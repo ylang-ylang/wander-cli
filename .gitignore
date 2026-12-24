@@ -1,0 +1,6 @@
+/dist/
+/wander
+*.test
+*.out
+coverage.txt
+.DS_Store

@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+# Hardened vm-gate reverse proxy rendered by wander CLI (no credentials embedded).
+#
+# Security & UX invariants:
+#   * GET /healthz always returns 200 ok.
+#   * /register (GET, POST, HEAD, or any subpath) ALWAYS returns 404 not found,
+#     even when users.json is missing or empty.
+#   * Startup bootstrap_default_admin() seeds a strong 24-char random password
+#     for DEFAULT_ADMIN_USER (default "admin") when users.json is missing/empty,
+#     atomically writes 0600 initial-admin-password.txt inside a 0700 dir,
+#     hashes with PBKDF2-HMAC-SHA256 (100k iterations) into 0600 users.json,
+#     and NEVER logs plaintext credentials.
+#   * Authorization header requests on /api/v1/* pass through to local VM
+#     (or authenticate against VM_AUTH_USER/VM_AUTH_PASS for /metrics and
+#     /dashboard/*).
+#   * Browser visitors without a valid session see a Bitwarden-friendly login
+#     form; successful POST /login issues a single-hop 302 directly to
+#     /dashboard/ (or the validated same-origin `next` path).
+import base64
+import calendar
+import datetime
+import hashlib
+import html
+import json
+import os
+import secrets
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib import error as urllib_error
+from urllib import request as urllib_request
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+BIND_HOST = os.environ.get("VM_GATE_BIND_HOST", "127.0.0.1")
+BIND_PORT = int(os.environ.get("VM_GATE_PORT", "<<<.GatePort>>>"))
+UPSTREAM = os.environ.get("VM_UPSTREAM", "http://127.0.0.1:<<<.VMPort>>>")
+DASHBOARD_UPSTREAM = os.environ.get("DASHBOARD_UPSTREAM", "http://127.0.0.1:<<<.DashboardPort>>>")
+USERS_FILE = os.environ.get("VM_GATE_USERS_FILE", "/var/lib/vm-gate/users.json")
+INITIAL_CREDS_FILENAME = "initial-admin-password.txt"
+DEFAULT_ADMIN_USER_ENV = "DEFAULT_ADMIN_USER"
+
+TITLE = <<<printf "%q" .Title>>>
+INSTANCE = <<<printf "%q" .NodeName>>>
+PLAN_QUOTA_BYTES = <<<.QuotaBytes>>>
+PLAN_RESET_DAY = <<<.ResetDay>>>
+PORTAL = True
+RETIRED_PREFIXES = ("/conf", "/vmui", "/select/vmui", "/vlogs")
+COOKIE_NAME = "vm_session"
+SESSION_TTL = 7 * 24 * 3600
+PBKDF2_ALGO = "sha256"
+PBKDF2_ITERATIONS = 100000
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+}
+
+VM_CREDS = (os.environ.get("VM_AUTH_USER", ""), os.environ.get("VM_AUTH_PASS", ""))
+SESSIONS = {}
+USERS = {}
+
+
+def log(message: str) -> None:
+    print(f"vm-gate: {message}", flush=True)
+
+
+def web_ui_enabled() -> bool:
+    return bool(PORTAL or DASHBOARD_UPSTREAM)
+
+
+def initial_creds_path() -> Path:
+    return Path(USERS_FILE).with_name(INITIAL_CREDS_FILENAME)
+
+
+def _atomic_write_private(path: Path, payload: str) -> None:
+    """Atomically write a 0600 file inside a 0700 parent directory."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def load_users() -> None:
+    """Read users.json into global USERS (missing file = empty; corrupt = fatal)."""
+    global USERS
+    USERS = {}
+    path = Path(USERS_FILE)
+    if not path.exists():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log(f"cannot read {path}: {exc}")
+        sys.exit(2)
+    if not isinstance(raw, dict):
+        log(f"malformed users file: {path}")
+        sys.exit(2)
+    users = raw.get("users", {})
+    if not isinstance(users, dict) or not all(
+            isinstance(record, dict) and "salt" in record and "hash" in record
+            for record in users.values()):
+        log(f"malformed users file: {path}")
+        sys.exit(2)
+    USERS = users
+
+
+def save_users() -> None:
+    """Persist USERS atomically (0600 file inside a 0700 directory)."""
+    payload = json.dumps({"users": USERS}, sort_keys=True) + "\n"
+    _atomic_write_private(Path(USERS_FILE), payload)
+
+
+def hash_password(password: str) -> tuple[str, str]:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        PBKDF2_ALGO, password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return salt.hex(), digest.hex()
+
+
+def verify_password(record: dict, password: str) -> bool:
+    try:
+        salt = bytes.fromhex(record["salt"])
+        expected = bytes.fromhex(record["hash"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    iterations = record.get("iterations", PBKDF2_ITERATIONS)
+    if type(iterations) is not int or iterations < 1:
+        return False
+    digest = hashlib.pbkdf2_hmac(
+        PBKDF2_ALGO, password.encode("utf-8"), salt, iterations)
+    return secrets.compare_digest(digest, expected)
+
+
+def bootstrap_default_admin() -> bool:
+    """Seed one default admin account when web UI is enabled and USERS is empty.
+
+    Generates a 24-char random password (secrets.token_urlsafe(18)), atomically
+    writes initial-admin-password.txt (0600), hashes with PBKDF2, atomically
+    writes users.json (0600), and logs only a non-secret notice.
+    """
+    if not web_ui_enabled() or USERS:
+        return False
+    username = os.environ.get(DEFAULT_ADMIN_USER_ENV, "admin").strip() or "admin"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in username):
+        log("invalid DEFAULT_ADMIN_USER value")
+        sys.exit(2)
+    password = secrets.token_urlsafe(18)
+    salt, digest = hash_password(password)
+    record = {
+        "salt": salt,
+        "hash": digest,
+        "iterations": PBKDF2_ITERATIONS,
+        "created": int(time.time()),
+    }
+    creds_path = initial_creds_path()
+    try:
+        _atomic_write_private(creds_path, f"username={username}\npassword={password}\n")
+        USERS[username] = record
+        save_users()
+    except OSError as exc:
+        USERS.pop(username, None)
+        log(f"cannot bootstrap default admin credentials: {exc}")
+        sys.exit(2)
+    log(f"bootstrapped default admin user={username}; initial credentials written to {creds_path}")
+    return True
+
+
+def form_fields(body: bytes) -> dict[str, str]:
+    fields = parse_qs(body.decode("utf-8", "replace"), keep_blank_values=True)
+    return {key: values[0] if values else "" for key, values in fields.items()}
+
+
+def new_session() -> str:
+    token = secrets.token_hex(24)
+    SESSIONS[token] = time.time() + SESSION_TTL
+    return token
+
+
+def session_token(headers: dict) -> str | None:
+    for key, value in headers.items():
+        if key.lower() != "cookie" or not value:
+            continue
+        for part in value.split(";"):
+            name, sep, content = part.strip().partition("=")
+            if sep and name == COOKIE_NAME and content:
+                return content
+    return None
+
+
+def session_valid(token: str | None) -> bool:
+    if token is None:
+        return False
+    expiry = SESSIONS.get(token)
+    if expiry is None:
+        return False
+    if expiry <= time.time():
+        del SESSIONS[token]
+        return False
+    return True
+
+
+def basic_auth() -> str | None:
+    user, password = VM_CREDS
+    if not user or not password:
+        return None
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return "Basic " + token
+
+
+def cycle_bounds_utc(now_ts: float, reset_day: int) -> tuple[int, int]:
+    """UTC monthly reset window [start, end) containing now_ts (day clamped 1..28)."""
+    day = max(1, min(int(reset_day or 1), 28))
+    now_dt = datetime.datetime.fromtimestamp(now_ts, tz=datetime.timezone.utc)
+
+    def _month_boundary(year: int, month: int) -> datetime.datetime:
+        while month < 1:
+            month += 12
+            year -= 1
+        while month > 12:
+            month -= 12
+            year += 1
+        last = calendar.monthrange(year, month)[1]
+        return datetime.datetime(year, month, min(day, last), 0, 0, 0, tzinfo=datetime.timezone.utc)
+
+    cur = _month_boundary(now_dt.year, now_dt.month)
+    if now_dt < cur:
+        start = _month_boundary(now_dt.year, now_dt.month - 1)
+        end = cur
+    else:
+        start = cur
+        end = _month_boundary(now_dt.year, now_dt.month + 1)
+    return int(start.timestamp()), int(end.timestamp())
+
+
+def parse_default_iface(route_text: str) -> str | None:
+    for line in route_text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == "00000000" and int(parts[3], 16) & 1:
+            return parts[0]
+    return None
+
+
+def vm_query(expression: str, timeout: float = 2.0) -> float | None:
+    auth = basic_auth()
+    if auth is None:
+        return None
+    url = UPSTREAM + "/api/v1/query?" + urlencode({"query": expression})
+    req = urllib_request.Request(url, headers={"Authorization": auth})
+    try:
+        with urllib_request.urlopen(req, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        series = payload["data"]["result"]
+        if not series:
+            return None
+        return float(series[0]["value"][1])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+
+
+def metrics_body() -> bytes:
+    now = time.time()
+    start, end = cycle_bounds_utc(now, PLAN_RESET_DAY)
+    instance = 'instance="' + INSTANCE + '"'
+    used = None
+    try:
+        with open("/proc/net/route", "r", encoding="ascii") as handle:
+            iface = parse_default_iface(handle.read())
+    except (OSError, ValueError):
+        iface = None
+    if iface:
+        seconds = max(int(now - start), 1)
+        device = json.dumps(iface)
+        rx = vm_query(f"increase_pure(node_network_receive_bytes_total{{device={device}}}[{seconds}s])")
+        tx = vm_query(f"increase_pure(node_network_transmit_bytes_total{{device={device}}}[{seconds}s])")
+        if rx is not None and tx is not None:
+            used = max(0, int(rx) + int(tx))
+    lines = [
+        "# HELP vps_traffic_cycle_used_bytes Traffic used in the current billing cycle in bytes.",
+        "# TYPE vps_traffic_cycle_used_bytes gauge",
+    ]
+    if used is not None:
+        lines.append("vps_traffic_cycle_used_bytes{" + instance + "} " + str(used))
+    lines.extend((
+        "# HELP vps_traffic_cycle_period_start_seconds Unix time of the current billing cycle start (UTC).",
+        "# TYPE vps_traffic_cycle_period_start_seconds gauge",
+        "vps_traffic_cycle_period_start_seconds{" + instance + "} " + str(start),
+        "# HELP vps_traffic_cycle_period_end_seconds Unix time of the next reset boundary (UTC).",
+        "# TYPE vps_traffic_cycle_period_end_seconds gauge",
+        "vps_traffic_cycle_period_end_seconds{" + instance + "} " + str(end),
+    ))
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def safe_next(raw_path: str) -> str:
+    """Allow only same-origin absolute paths in Location headers."""
+    if (not raw_path.startswith("/") or raw_path.startswith("//")
+            or "\\" in raw_path or any(ord(c) < 32 or ord(c) == 127 for c in raw_path)):
+        return "/"
+    return raw_path
+
+
+def session_response(next_path: str = "/") -> tuple:
+    cookie = (f"{COOKIE_NAME}={new_session()}; HttpOnly; Secure; SameSite=Lax; "
+              f"Max-Age={SESSION_TTL}; Path=/")
+    target = safe_next(next_path)
+    if PORTAL and DASHBOARD_UPSTREAM and target == "/":
+        target = "/dashboard/"
+    return 302, {"Location": target, "Set-Cookie": cookie}, b""
+
+
+def logout_response() -> tuple:
+    cookie = f"{COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/"
+    return 302, {"Location": "/login", "Set-Cookie": cookie}, b""
+
+
+PAGE_CSS = (
+    ":root{color-scheme:light;--bg:#f6f7f9;--surface:#ffffff;"
+    "--border:rgba(15,23,42,.08);--border-s:rgba(15,23,42,.15);"
+    "--shadow:0 1px 2px rgba(15,23,42,.04),0 8px 24px rgba(15,23,42,.05);"
+    "--text:#0f172a;--muted:#64748b;--accent:#2563eb;--accent-h:#1d4ed8;"
+    "--ring:rgba(37,99,235,.16);--err:#e11d48;--err-bg:rgba(225,29,72,.09)}"
+    "[data-theme='dark']{color-scheme:dark;--bg:#0b0f17;--surface:#111827;"
+    "--border:rgba(255,255,255,.08);--border-s:rgba(255,255,255,.16);"
+    "--shadow:0 1px 2px rgba(0,0,0,.35),0 10px 30px rgba(0,0,0,.28);"
+    "--text:#f1f5f9;--muted:#94a3b8;--accent:#3b82f6;--accent-h:#60a5fa;"
+    "--ring:rgba(59,130,246,.22);--err:#f43f5e;--err-bg:rgba(244,63,94,.14)}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;min-height:100vh;display:flex;align-items:center;"
+    "justify-content:center;padding:24px 16px;background:var(--bg);"
+    "color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"
+    '"Segoe UI",Inter,sans-serif;-webkit-font-smoothing:antialiased}'
+    ".shell{width:380px;max-width:100%}"
+    ".brand{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:22px}"
+    ".brand svg{width:30px;height:30px;color:var(--accent);display:block}"
+    ".brand-name{font-size:17px;font-weight:650;letter-spacing:-.02em}"
+    ".brand-host{font-size:12px;color:var(--muted);padding:2px 8px;"
+    "border:1px solid var(--border);border-radius:999px;background:var(--surface)}"
+    ".card{background:var(--surface);border:1px solid var(--border);"
+    "border-radius:14px;box-shadow:var(--shadow);padding:26px 24px}"
+    ".card h1{margin:0 0 18px;font-size:17px;font-weight:650}"
+    "label{display:block;font-size:12.5px;font-weight:500;color:var(--muted);margin:14px 0 6px}"
+    "label:first-of-type{margin-top:0}"
+    "input{width:100%;height:40px;padding:0 12px;border:1px solid var(--border-s);"
+    "border-radius:9px;font:inherit;font-size:14px;background:var(--bg);color:var(--text)}"
+    "input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}"
+    "button{width:100%;height:40px;margin-top:20px;border:0;border-radius:9px;"
+    "background:var(--accent);color:#fff;font:inherit;font-size:14px;font-weight:600;cursor:pointer}"
+    "button:hover{background:var(--accent-h)}"
+    ".error{margin:14px 0 0;padding:9px 12px;border-radius:8px;font-size:13px;"
+    "color:var(--err);background:var(--err-bg)}"
+)
+
+THEME_INIT_JS = (
+    "(function(){try{var t=localStorage.getItem('wander-theme');"
+    "if(t!=='light'&&t!=='dark'){t=window.matchMedia&&"
+    "window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}"
+    "document.documentElement.setAttribute('data-theme',t);}catch(e){}})();"
+)
+
+BRAND_SVG = (
+    '<svg viewBox="0 0 28 28" fill="none" aria-hidden="true">'
+    '<rect width="28" height="28" rx="7" fill="currentColor"/>'
+    '<path d="M6.5 9.2L10 19.3L14 11.2L18 19.3L21.5 9.2" stroke="#fff" '
+    'stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+
+
+def page_html(error: str = "", username: str = "", next_path: str = "/") -> bytes:
+    """Bitwarden-friendly login page."""
+    error_html = f'<p class="error">{html.escape(error)}</p>' if error else ""
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{html.escape(TITLE)} · Sign in</title>\n"
+        f"<script>{THEME_INIT_JS}</script>\n"
+        f"<style>{PAGE_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<div class="shell">\n'
+        f'<div class="brand">{BRAND_SVG}'
+        '<span class="brand-name">WANDer</span>'
+        f'<span class="brand-host">{html.escape(TITLE)}</span></div>\n'
+        '<form id="login-form" name="login" '
+        'class="card" method="post" action="/login" autocomplete="on">\n'
+        f'<input type="hidden" name="next" value="{html.escape(safe_next(next_path), quote=True)}">\n'
+        "<h1>Sign in</h1>\n"
+        '<label for="username">Username</label>\n'
+        '<input id="username" name="username" type="text" autocomplete="username" '
+        'autocapitalize="none" autocorrect="off" required autofocus spellcheck="false" value="'
+        f'{html.escape(username, quote=True)}">\n'
+        '<label for="password">Password</label>\n'
+        '<input id="password" name="password" type="password" '
+        'autocomplete="current-password" required>\n'
+        '<button type="submit">Sign in</button>\n'
+        f"{error_html}"
+        "</form>\n"
+        "</div>\n"
+        "</body>\n"
+        "</html>\n"
+    ).encode("utf-8")
+
+
+def http_request(method: str, url: str, headers: dict, body: bytes):
+    req = urllib_request.Request(url, data=body or None, method=method, headers=headers)
+    try:
+        with urllib_request.urlopen(req, timeout=30) as response:
+            return response.status, dict(response.headers), response.read()
+    except urllib_error.HTTPError as exc:
+        return exc.code, dict(exc.headers), exc.read()
+    except OSError as exc:
+        log(f"upstream {url}: {exc}")
+        return (502, {"Content-Type": "text/plain; charset=utf-8"},
+                b"gate: upstream unavailable\n")
+
+
+def proxy(method: str, raw_path: str, headers: dict, body: bytes,
+          *, authenticated: bool = False, upstream: str = UPSTREAM) -> tuple:
+    forwarded: dict = {}
+    for key, value in headers.items():
+        lowered = key.lower()
+        if lowered in HOP_BY_HOP or lowered in ("host", "content-length", "date"):
+            continue
+        if lowered == "cookie":
+            kept = [part.strip() for part in value.split(";")
+                    if part.strip().partition("=")[0] != COOKIE_NAME]
+            if not kept:
+                continue
+            value = "; ".join(kept)
+        forwarded[key] = value
+    if authenticated:
+        basic = basic_auth()
+        if basic is not None:
+            forwarded["Authorization"] = basic
+    status, response_headers, payload = http_request(
+        method, upstream + raw_path, forwarded, body)
+    clean = {key: value for key, value in response_headers.items()
+             if key.lower() not in HOP_BY_HOP
+             and key.lower() not in ("content-length", "date")}
+    return status, clean, payload
+
+
+def is_retired(path: str) -> bool:
+    return any(path == prefix or path.startswith(prefix + "/")
+               for prefix in RETIRED_PREFIXES)
+
+
+def route(method: str, raw_path: str, headers: dict, body: bytes = b"") -> tuple:
+    path = urlsplit(raw_path).path
+    next_path = "/" if path == "/login" else raw_path
+    if method in ("GET", "HEAD") and path == "/healthz":
+        return 200, {"Content-Type": "text/plain; charset=utf-8"}, b"ok\n"
+    if method in ("GET", "HEAD") and path == "/metrics":
+        expected = basic_auth()
+        provided = next((value for key, value in headers.items()
+                         if key.lower() == "authorization"), "")
+        if expected is not None and secrets.compare_digest(provided, expected):
+            return 200, {"Content-Type": "text/plain; charset=utf-8"}, metrics_body()
+        return 401, {"Content-Type": "text/plain; charset=utf-8",
+                     "WWW-Authenticate": 'Basic realm="wander-mon"'}, b"unauthorized\n"
+    # Public registration is permanently disabled: /register always returns 404.
+    if path == "/register" or path.startswith("/register/"):
+        return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found\n"
+    retired = is_retired(path)
+    dashboard_request = DASHBOARD_UPSTREAM and (path == "/dashboard" or path.startswith("/dashboard/"))
+    if any(key.lower() == "authorization" for key in headers):
+        if retired or dashboard_request:
+            expected = basic_auth()
+            provided = next(value for key, value in headers.items()
+                            if key.lower() == "authorization")
+            if expected is None or not secrets.compare_digest(provided, expected):
+                return 401, {"Content-Type": "text/plain; charset=utf-8",
+                             "WWW-Authenticate": 'Basic realm="wander-mon"'}, b"unauthorized\n"
+            if retired:
+                return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found\n"
+            return proxy(method, raw_path, headers, body, upstream=DASHBOARD_UPSTREAM)
+        return proxy(method, raw_path, headers, body)
+    if not web_ui_enabled():
+        return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found\n"
+    if method == "POST" and path == "/logout":
+        token = session_token(headers)
+        if token is not None:
+            SESSIONS.pop(token, None)
+        return logout_response()
+    if session_valid(session_token(headers)):
+        if retired:
+            return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found\n"
+        if dashboard_request:
+            return proxy(method, raw_path, headers, body, upstream=DASHBOARD_UPSTREAM)
+        if PORTAL and DASHBOARD_UPSTREAM:
+            if method in ("GET", "HEAD") and path == "/":
+                return 302, {"Location": "/dashboard/"}, b""
+            if method in ("GET", "HEAD") and path == "/traffic":
+                query = urlsplit(raw_path).query
+                target = "/dashboard/traffic" + (f"?{query}" if query else "")
+                return 302, {"Location": target}, b""
+        if method in ("GET", "HEAD") and path == "/":
+            return 404, {"Content-Type": "text/plain; charset=utf-8"}, b"not found\n"
+        return proxy(method, raw_path, headers, body, authenticated=True)
+    if method == "POST" and path == "/login":
+        fields = form_fields(body)
+        username = fields.get("username", "")
+        record = USERS.get(username)
+        if record is not None and verify_password(record, fields.get("password", "")):
+            return session_response(fields.get("next", "/"))
+        page = page_html("Invalid username or password", username, fields.get("next", "/"))
+        return 200, {"Content-Type": "text/html; charset=utf-8"}, page
+    page = page_html(next_path=next_path)
+    return 200, {"Content-Type": "text/html; charset=utf-8"}, page
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self._answer(b"")
+
+    def do_HEAD(self):
+        self._answer(b"", head=True)
+
+    def do_POST(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        self._answer(self.rfile.read(length) if length else b"")
+
+    def _answer(self, body: bytes, head: bool = False):
+        try:
+            status, response_headers, payload = route(
+                self.command, self.path, dict(self.headers), body)
+        except Exception as exc:
+            log(f"{self.command} {self.path}: {exc!r}")
+            status, response_headers, payload = (
+                500, {"Content-Type": "text/plain; charset=utf-8"}, b"internal error\n")
+        self.send_response(status)
+        for key, value in response_headers.items():
+            if key.lower() not in HOP_BY_HOP:
+                self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(payload)
+
+    def log_message(self, fmt: str, *args):
+        log(f"{self.client_address[0]} {fmt % args}")
+
+
+def main() -> None:
+    load_users()
+    bootstrap_default_admin()
+    server = ThreadingHTTPServer((BIND_HOST, BIND_PORT), Handler)
+    log(f"listening on {BIND_HOST}:{BIND_PORT} users={len(USERS)}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

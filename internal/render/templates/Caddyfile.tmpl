@@ -1,0 +1,9 @@
+# Caddy reverse proxy rendered by wander CLI for {{.NodeName}} ({{.Domain}}).
+{{.Domain}} {
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy same-origin
+    }
+    reverse_proxy 127.0.0.1:{{.GatePort}}
+}

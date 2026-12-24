@@ -1,0 +1,157 @@
+# Decentralized WANDer VPS monitoring stack rendered by wander CLI.
+# Node: {{.NodeName}} ({{.Domain}})
+# All internal services bind strictly to 127.0.0.1; credentials stay in 0600 env files.
+
+services:
+  victoria-metrics:
+    image: victoriametrics/victoria-metrics:v1.113.0
+    container_name: wander-mon-vm
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        umask 077; exec /victoria-metrics-prod
+        --storageDataPath=/victoria-metrics-data
+        --retentionPeriod=90d
+        --httpListenAddr=127.0.0.1:{{.VMPort}}
+        --promscrape.config=/etc/vm/vm-scrape.yml
+        --httpAuth.username="$$VM_AUTH_USER"
+        --httpAuth.password="$$VM_AUTH_PASS"
+    env_file:
+      - ./vm.env
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./data/vm:/victoria-metrics-data
+      - ./vm-scrape.yml:/etc/vm/vm-scrape.yml:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -O /dev/null
+          --header="Authorization: Basic $$(printf '%s:%s' "$$VM_AUTH_USER" "$$VM_AUTH_PASS" | base64)"
+          http://127.0.0.1:{{.VMPort}}/health
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.1
+    container_name: wander-mon-node-exporter
+    pid: host
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+      - --web.listen-address=127.0.0.1:{{.NodeExporterPort}}
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host:ro,rslave
+    healthcheck:
+      test: ["CMD", "/bin/node_exporter", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  traffic-exporter:
+    image: python:3.12-alpine
+    container_name: wander-mon-traffic-exporter
+    command: ["python3", "/app/traffic-exporter.py"]
+    user: "0:0"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ./vm.env
+    volumes:
+      - ./traffic-exporter.py:/app/traffic-exporter.py:ro
+      - ./data/traffic-exporter:/var/lib/traffic-exporter
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:{{.ExporterPort}}/healthz', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  vm-gate:
+    image: python:3.12-alpine
+    container_name: wander-mon-gate
+    command: ["python3", "/app/gate.py"]
+    user: "0:0"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ./vm.env
+    volumes:
+      - ./gate.py:/app/gate.py:ro
+      - ./data/vm-gate:/var/lib/vm-gate
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:{{.GatePort}}/healthz', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  dashboard:
+    image: {{.DashboardImage}}
+    container_name: wander-mon-dashboard
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - ./dashboard.env
+    depends_on:
+      vm-gate:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:{{.DashboardPort}}/healthz || curl -fsS http://127.0.0.1:{{.DashboardPort}}/healthz >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+{{- if .UseCaddy}}
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: wander-mon-caddy
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/caddy/data:/data
+      - ./data/caddy/config:/config
+    depends_on:
+      vm-gate:
+        condition: service_healthy
+{{- end}}

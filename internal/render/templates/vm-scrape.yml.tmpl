@@ -1,0 +1,33 @@
+# VictoriaMetrics built-in scrape configuration rendered by wander CLI.
+scrape_configs:
+  - job_name: vmsingle
+    scrape_interval: 30s
+    metrics_path: /metrics
+    basic_auth:
+      username: "%{VM_AUTH_USER}"
+      password: "%{VM_AUTH_PASS}"
+    static_configs:
+      - targets: ["127.0.0.1:{{.VMPort}}"]
+
+  - job_name: node
+    scrape_interval: 15s
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:{{.NodeExporterPort}}"]
+
+  - job_name: traffic-exporter
+    scrape_interval: 30s
+    metrics_path: /metrics
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:{{.ExporterPort}}"]
+
+  - job_name: vm-gate
+    scrape_interval: 30s
+    metrics_path: /metrics
+    honor_labels: true
+    basic_auth:
+      username: "%{VM_AUTH_USER}"
+      password: "%{VM_AUTH_PASS}"
+    static_configs:
+      - targets: ["127.0.0.1:{{.GatePort}}"]
