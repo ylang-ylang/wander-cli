@@ -238,18 +238,49 @@ func (n *NodeConfig) EffectiveBaseConfig() BaseModuleConfig {
 	return res
 }
 
-// DeclaredModulePorts returns the public TCP and UDP ports required by a single enabled module.
-// Modules are independent: a module contributes ports to base firewall only when enabled alongside base.
-func (n *NodeConfig) DeclaredModulePorts(modName string) (tcp []int, udp []int) {
+// DeclaredModulePorts returns the public TCP and UDP ports required by a single enabled module
+// in the context of all enabled modules on the node.
+// Modules remain independent: a module contributes ports to base firewall only when enabled alongside base.
+func (n *NodeConfig) DeclaredModulePorts(modName string, enabledModules []string) (tcp []int, udp []int) {
 	switch modName {
+	case module.Ingress:
+		in := n.EffectiveIngressConfig(enabledModules)
+		if in.PublicHTTPPort != nil && *in.PublicHTTPPort > 0 {
+			tcp = append(tcp, *in.PublicHTTPPort)
+		}
+		if in.PublicHTTPSPort > 0 {
+			tcp = append(tcp, in.PublicHTTPSPort)
+		}
+		if in.FRPS != nil && (in.FRPS.Enabled == nil || *in.FRPS.Enabled) {
+			// Only open FRPS bind_port publicly when NOT loopback-only (frp-over-xray).
+			if in.FRPS.BindLoopback == nil || !*in.FRPS.BindLoopback {
+				tcp = append(tcp, in.FRPS.BindPort)
+			}
+		}
+		if in.DERP != nil && in.DERP.Enabled && (in.DERP.STUN == nil || *in.DERP.STUN) {
+			udp = append(udp, in.DERP.STUNPort)
+		}
+	case module.Proxy:
+		// Standalone proxy (without ingress) listens directly on public_port (default 443).
+		// When ingress is enabled, HAProxy owns 443 and forwards SNI to loopback proxy.
+		if !module.Contains(enabledModules, module.Ingress) {
+			p := n.EffectiveProxyConfig("", "", enabledModules)
+			if p.PublicPort > 0 {
+				tcp = append(tcp, p.PublicPort)
+			}
+		}
+	case module.Security:
+		sec := n.EffectiveSecurityConfig()
+		if sec.Endlessh != nil && sec.Endlessh.Enabled {
+			tcp = append(tcp, sec.Endlessh.Ports...)
+		}
 	case module.Monitor:
-		// Caddy reverse proxy listens publicly on 80 (ACME/redirect) and 443 (HTTPS).
-		// When reverse_proxy == "none", monitor binds strictly to 127.0.0.1 and needs no public ports.
-		if n.ReverseProxy == ReverseProxyCaddy {
-			return []int{80, 443}, nil
+		// Only standalone Caddy needs public 80/443; HAProxy/none modes bind loopback.
+		if n.EffectiveReverseProxy(enabledModules) == ReverseProxyCaddy {
+			tcp = append(tcp, 80, 443)
 		}
 	}
-	return nil, nil
+	return tcp, udp
 }
 
 // AggregateFirewallPorts returns deduplicated, sorted public TCP and UDP ports
@@ -271,7 +302,7 @@ func (n *NodeConfig) AggregateFirewallPorts(enabledModules []string) (tcpPorts [
 		}
 	}
 	for _, mod := range enabledModules {
-		t, u := n.DeclaredModulePorts(mod)
+		t, u := n.DeclaredModulePorts(mod, enabledModules)
 		for _, p := range t {
 			if p > 0 && p != baseCfg.SSHDPort {
 				tcpSet[p] = true
@@ -297,23 +328,26 @@ func (n *NodeConfig) AggregateFirewallPorts(enabledModules []string) (tcpPorts [
 
 // NodeConfig represents one managed node in wander.toml.
 type NodeConfig struct {
-	Type           string            `toml:"type" json:"type"`
-	Host           string            `toml:"host" json:"host"`
-	SSHUser        string            `toml:"ssh_user" json:"ssh_user"`
-	SSHPort        int               `toml:"ssh_port" json:"ssh_port"`
-	SSHKey         string            `toml:"ssh_key" json:"ssh_key,omitempty"`
-	PublicIP       string            `toml:"public_ip" json:"public_ip"`
-	Domain         string            `toml:"domain" json:"domain"`
-	Provider       string            `toml:"provider" json:"provider,omitempty"`
-	Location       string            `toml:"location" json:"location,omitempty"`
-	QuotaGiB       float64           `toml:"quota_gib" json:"quota_gib"`
-	ResetDay       int               `toml:"reset_day" json:"reset_day"`
-	ReverseProxy   string            `toml:"reverse_proxy" json:"reverse_proxy"`
-	DashboardImage string            `toml:"dashboard_image" json:"dashboard_image"`
-	Peers          PeerSpec          `toml:"peers" json:"peers"`
-	EndpointURL    string            `toml:"endpoint_url" json:"endpoint_url,omitempty"`
-	Modules        []string          `toml:"modules" json:"modules,omitempty"`
-	Base           *BaseModuleConfig `toml:"base" json:"base,omitempty"`
+	Type           string                `toml:"type" json:"type"`
+	Host           string                `toml:"host" json:"host"`
+	SSHUser        string                `toml:"ssh_user" json:"ssh_user"`
+	SSHPort        int                   `toml:"ssh_port" json:"ssh_port"`
+	SSHKey         string                `toml:"ssh_key" json:"ssh_key,omitempty"`
+	PublicIP       string                `toml:"public_ip" json:"public_ip"`
+	Domain         string                `toml:"domain" json:"domain"`
+	Provider       string                `toml:"provider" json:"provider,omitempty"`
+	Location       string                `toml:"location" json:"location,omitempty"`
+	QuotaGiB       float64               `toml:"quota_gib" json:"quota_gib"`
+	ResetDay       int                   `toml:"reset_day" json:"reset_day"`
+	ReverseProxy   string                `toml:"reverse_proxy" json:"reverse_proxy"`
+	DashboardImage string                `toml:"dashboard_image" json:"dashboard_image"`
+	Peers          PeerSpec              `toml:"peers" json:"peers"`
+	EndpointURL    string                `toml:"endpoint_url" json:"endpoint_url,omitempty"`
+	Modules        []string              `toml:"modules" json:"modules,omitempty"`
+	Base           *BaseModuleConfig     `toml:"base" json:"base,omitempty"`
+	Ingress        *IngressModuleConfig  `toml:"ingress" json:"ingress,omitempty"`
+	Proxy          *ProxyModuleConfig    `toml:"proxy" json:"proxy,omitempty"`
+	Security       *SecurityModuleConfig `toml:"security" json:"security,omitempty"`
 
 	peersPresent bool
 }
@@ -439,8 +473,8 @@ func (n *NodeConfig) Validate(name string) error {
 	if n.ResetDay < 1 || n.ResetDay > 28 {
 		return fmt.Errorf("node %q: reset_day %d must be between 1 and 28 (UTC)", name, n.ResetDay)
 	}
-	if n.ReverseProxy != ReverseProxyCaddy && n.ReverseProxy != ReverseProxyNone {
-		return fmt.Errorf("node %q: reverse_proxy %q must be %q or %q", name, n.ReverseProxy, ReverseProxyCaddy, ReverseProxyNone)
+	if n.ReverseProxy != ReverseProxyCaddy && n.ReverseProxy != ReverseProxyNone && n.ReverseProxy != ReverseProxyHAProxy {
+		return fmt.Errorf("node %q: reverse_proxy %q must be %q, %q, or %q", name, n.ReverseProxy, ReverseProxyCaddy, ReverseProxyHAProxy, ReverseProxyNone)
 	}
 	if len(n.Modules) > 0 {
 		canonical, err := module.SortAndValidate(n.Modules)
@@ -479,6 +513,9 @@ func (n *NodeConfig) Validate(name string) error {
 				return fmt.Errorf("node %q: invalid base.orphan_containers entry %q", name, c)
 			}
 		}
+	}
+	if err := validateModuleConfigs(name, n); err != nil {
+		return err
 	}
 	return nil
 }
@@ -704,6 +741,7 @@ func (c *Config) MarshalTOML() string {
 				fmt.Fprintf(&buf, "cleanup_orphans = %v\n", *n.Base.CleanupOrphans)
 			}
 		}
+		marshalExtendedModulesTOML(&buf, name, n)
 	}
 	return buf.String()
 }

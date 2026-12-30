@@ -170,7 +170,8 @@ func RenderBaseModule(cfg *config.Config, nodeName string, enabledModules []stri
 }
 
 // RenderModule renders one specified module for a node.
-// peerEnabledModules is the full set of modules enabled on the node (used by `base` for optional port aggregation).
+// enabledModules is the full set of modules enabled on the node (used for optional cross-module synergy
+// such as base port aggregation, proxy/ingress loopback routing, and monitor HAProxy fronting).
 func RenderModule(cfg *config.Config, configDir, nodeName, modName string, enabledModules []string) (*ModuleBundle, error) {
 	norm, err := module.Normalize(modName)
 	if err != nil {
@@ -179,8 +180,14 @@ func RenderModule(cfg *config.Config, configDir, nodeName, modName string, enabl
 	switch norm {
 	case module.Base:
 		return RenderBaseModule(cfg, nodeName, enabledModules)
+	case module.Ingress:
+		return RenderIngressModule(cfg, configDir, nodeName, enabledModules)
+	case module.Proxy:
+		return RenderProxyModule(cfg, configDir, nodeName, enabledModules)
+	case module.Security:
+		return RenderSecurityModule(cfg, nodeName)
 	case module.Monitor:
-		b, err := RenderNode(cfg, configDir, nodeName)
+		b, err := renderMonitorBundle(cfg, configDir, nodeName, enabledModules)
 		if err != nil {
 			return nil, err
 		}
@@ -194,7 +201,7 @@ func RenderModule(cfg *config.Config, configDir, nodeName, modName string, enabl
 			Files:       b.Files,
 		}, nil
 	default:
-		return nil, fmt.Errorf("module %q rendering is not implemented yet", norm)
+		return nil, fmt.Errorf("unknown module %q", norm)
 	}
 }
 
@@ -234,7 +241,17 @@ func WriteModuleBundle(mb *ModuleBundle, outDir string) ([]string, error) {
 	}
 	written := make([]string, 0, len(mb.Files))
 	for _, f := range mb.Files {
-		target := filepath.Join(outDir, f.Name)
+		target := filepath.Join(outDir, filepath.FromSlash(f.Name))
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			return nil, fmt.Errorf("create parent dir for %s: %w", target, err)
+		}
+		if f.Secret {
+			if err := config.WritePrivateFile(target, f.Content); err != nil {
+				return nil, err
+			}
+			written = append(written, target)
+			continue
+		}
 		tmp := target + ".tmp"
 		if err := os.WriteFile(tmp, f.Content, f.Mode); err != nil {
 			return nil, fmt.Errorf("write %s: %w", target, err)

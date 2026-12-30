@@ -231,4 +231,33 @@ func TestCLIModularCommandsRenderUpDriftVerify(t *testing.T) {
 	if code != 1 || !strings.Contains(out, "base_firewall_nft") || !strings.Contains(out, "FAIL") {
 		t.Fatalf("vps verify baseonly expected exit 1, got code=%d out=%q err=%q", code, out, errOut)
 	}
+
+	// Add a 5-module node and test render + vps tls renew.
+	code, _, errOut = run(app, "--config", cfgDir, "node", "add",
+		"--name", "edge1", "--type", "vps", "--host", "203.0.113.32",
+		"--modules", "base,ingress,proxy,security,monitor")
+	if code != 0 {
+		t.Fatalf("node add edge1 failed: code=%d err=%q", code, errOut)
+	}
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "render", "edge1", "--out", filepath.Join(renderDir, "edge1"), "--json")
+	if code != 0 {
+		t.Fatalf("vps render edge1 failed: code=%d err=%q", code, errOut)
+	}
+	for _, rel := range []string{"base/wander-fw.nft", "security/compose.yaml", "proxy/xray/config.json", "monitor/compose.yaml", "ingress/haproxy.cfg"} {
+		if _, err := os.Stat(filepath.Join(renderDir, "edge1", rel)); err != nil {
+			t.Fatalf("missing rendered %s: %v", rel, err)
+		}
+	}
+
+	// vps tls renew on edge1 with stub SSH runner.
+	stub.stdout = `{"tls_mode":"selfsigned","certs":{"mon.edge1.example.com":"renewed"},"reloaded":["vps-haproxy"]}`
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "tls", "renew", "edge1", "--force", "--json")
+	if code != 0 || !strings.Contains(out, "vps-haproxy") || !strings.Contains(out, "renewed") {
+		t.Fatalf("vps tls renew failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	// vps tls renew on baseonly (no ingress module) fails fast.
+	code, _, _ = run(app, "--config", cfgDir, "vps", "tls", "renew", "baseonly")
+	if code == 0 {
+		t.Fatal("expected vps tls renew on node without ingress to fail")
+	}
 }

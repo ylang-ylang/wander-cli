@@ -254,33 +254,79 @@ fi
 pass "Active host crowdsec.service disabled+stopped and orphan containers removed automatically"
 
 # ============================================================================
-# ASSERTION E: Mid-Deploy SSH SIGKILL Disconnect Drill (systemd-run in system.slice)
+# ASSERTION E: Independent solo `proxy` (standalone :443 without ingress!)
 # ============================================================================
-log "Assertion E: Mid-deploy SSH SIGKILL disconnect drill (systemd-run system.slice survival)"
-CFG_COMBO="${STATE_DIR}/cfg-combo"
-mkdir -p "${CFG_COMBO}/secrets"
-cp -a "${SHARED_CFG}/secrets/sim1.basic.json" "${CFG_COMBO}/secrets/sim1.basic.json"
-chmod 0600 "${CFG_COMBO}/secrets/sim1.basic.json"
-"${SIM_DIR}/fixtures/make-config.sh" combo-base-monitor "${CFG_COMBO}" "${KEY_PATH}" "${DASH_IMG}" "http://127.0.0.1:${TUNNEL_PORT}"
+log "Assertion E: Independent solo proxy module (Xray REALITY standalone on :443, zero anonymous volumes)"
+CFG_PROXY="${STATE_DIR}/cfg-solo-proxy"
+"${SIM_DIR}/fixtures/make-config.sh" solo-proxy "${CFG_PROXY}" "${KEY_PATH}" "${DASH_IMG}"
+"${WANDER_BIN}" --config "${CFG_PROXY}" vps up sim1 --skip-dns
+docker exec "${CONTAINER}" ss -tlnH "sport = :443" | grep -q ":443" || fail "standalone vps-xray not listening on :443"
+"${WANDER_BIN}" --config "${CFG_PROXY}" vps verify sim1
+"${WANDER_BIN}" --config "${CFG_PROXY}" vps drift sim1 --json | grep -q '"drifted": false' || fail "solo proxy drift non-zero"
+pass "Solo proxy converged independently on :443 (auto X25519, zero anonymous volumes), verify PASS, drift zero"
 
-# Stop monitor containers so docker compose up -d performs real startup work (~3-5s).
+# ============================================================================
+# ASSERTION F: Independent solo `security` (CrowdSec :8081 + /var/log bind + Endlessh avoiding sshd_port=22 + auto-clean host crowdsec.service)
+# ============================================================================
+log "Assertion F: Independent solo security module (CrowdSec + Endlessh avoiding sshd_port + host crowdsec.service split-brain cleanup)"
+# Re-plant active+enabled fake host crowdsec.service to verify security module cleans it independently!
+docker exec "${CONTAINER}" systemctl enable --now crowdsec.service >/dev/null
+docker exec "${CONTAINER}" systemctl is-active --quiet crowdsec.service || fail "failed to re-enable fake crowdsec.service"
+
+CFG_SEC="${STATE_DIR}/cfg-solo-security"
+"${SIM_DIR}/fixtures/make-config.sh" solo-security "${CFG_SEC}" "${KEY_PATH}" "${DASH_IMG}"
+"${WANDER_BIN}" --config "${CFG_SEC}" vps up sim1 --skip-dns
+
+# Wait briefly for CrowdSec LAPI /health to answer 200 on 127.0.0.1:8081.
+for _ in $(seq 1 45); do
+  if docker exec "${CONTAINER}" curl -fsS http://127.0.0.1:8081/health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+docker exec "${CONTAINER}" curl -fsS http://127.0.0.1:8081/health >/dev/null 2>&1 || {
+  docker exec "${CONTAINER}" docker logs --tail=30 vps-crowdsec || true
+  fail "CrowdSec LAPI did not become healthy on 127.0.0.1:8081"
+}
+if docker exec "${CONTAINER}" systemctl is-active --quiet crowdsec.service 2>/dev/null; then
+  fail "security module failed to disable host crowdsec.service!"
+fi
+docker exec "${CONTAINER}" ss -tlnH "sport = :2222" | grep -q ":2222" || fail "vps-endlessh not listening on 2222"
+"${WANDER_BIN}" --config "${CFG_SEC}" vps verify sim1
+"${WANDER_BIN}" --config "${CFG_SEC}" vps drift sim1 --json | grep -q '"drifted": false' || fail "solo security drift non-zero"
+pass "Solo security converged independently (CrowdSec 30s wget health + /var/log bind + Endlessh on 2222 avoiding 22 + host crowdsec.service disabled), verify PASS, drift zero"
+
+# ============================================================================
+# ASSERTION G: Mid-Deploy SSH SIGKILL Disconnect Drill (all 5 modules via systemd-run in system.slice)
+# ============================================================================
+log "Assertion G: Mid-deploy SSH SIGKILL disconnect drill (full 5-module deploy in system.slice)"
+CFG_FULL="${STATE_DIR}/cfg-full5"
+mkdir -p "${CFG_FULL}/secrets"
+cp -a "${SHARED_CFG}/secrets/sim1.basic.json" "${CFG_FULL}/secrets/sim1.basic.json"
+chmod 0600 "${CFG_FULL}/secrets/sim1.basic.json"
+"${SIM_DIR}/fixtures/make-config.sh" full-5-modules "${CFG_FULL}" "${KEY_PATH}" "${DASH_IMG}" "http://127.0.0.1:${TUNNEL_PORT}"
+
+# Pre-pull haproxy & frps images so the disconnect drill measures clean deploy execution, not slow registry download.
+docker exec "${CONTAINER}" docker pull -q haproxy:3.1-alpine >/dev/null
+docker exec "${CONTAINER}" docker pull -q fatedier/frps:v0.72.1 >/dev/null
+
+# Stop monitor containers so the 5-module deploy performs real startup work (~5s).
 docker exec "${CONTAINER}" docker compose -f /opt/wander/mon/compose.yaml stop >/dev/null
 BEFORE_RUNS="$(docker exec "${CONTAINER}" ls -1 /opt/wander/state/runs 2>/dev/null | sort || true)"
 
-# Launch detached deploy in background.
-"${WANDER_BIN}" --config "${CFG_COMBO}" vps up sim1 --confirm-fw --skip-dns >"${STATE_DIR}/disconnect.out" 2>&1 &
+# Launch detached 5-module deploy in background.
+"${WANDER_BIN}" --config "${CFG_FULL}" vps up sim1 --confirm-fw --skip-dns >"${STATE_DIR}/disconnect.out" 2>&1 &
 WANDER_PID=$!
 
 # Wait until the new run directory appears on the remote host and systemd-run unit is active.
 NEW_RUN=""
 UNIT_SLICE=""
-for _ in $(seq 1 80); do
+for _ in $(seq 1 100); do
   AFTER_RUNS="$(docker exec "${CONTAINER}" ls -1 /opt/wander/state/runs 2>/dev/null | sort || true)"
   NEW_RUN="$(comm -13 <(printf '%s\n' "${BEFORE_RUNS}") <(printf '%s\n' "${AFTER_RUNS}") | tail -n 1 || true)"
   if [ -n "${NEW_RUN}" ] && docker exec "${CONTAINER}" test -f "/opt/wander/state/runs/${NEW_RUN}/unit"; then
     UNIT_NAME="$(docker exec "${CONTAINER}" cat "/opt/wander/state/runs/${NEW_RUN}/unit")"
     UNIT_SLICE="$(docker exec "${CONTAINER}" systemctl show "${UNIT_NAME}.service" -p Slice --value 2>/dev/null || true)"
-    # Immediately SIGKILL the local SSH child process of wander!
     SSH_PIDS="$(pgrep -P "${WANDER_PID}" -x ssh || true)"
     if [ -n "${SSH_PIDS}" ]; then
       kill -9 ${SSH_PIDS} 2>/dev/null || true
@@ -300,7 +346,7 @@ set -e
 
 # Wait for the detached remote systemd-run unit to complete on its own and write exit_code=0.
 REMOTE_RC=""
-for _ in $(seq 1 120); do
+for _ in $(seq 1 180); do
   if docker exec "${CONTAINER}" test -f "/opt/wander/state/runs/${NEW_RUN}/exit_code"; then
     REMOTE_RC="$(docker exec "${CONTAINER}" cat "/opt/wander/state/runs/${NEW_RUN}/exit_code")"
     break
@@ -309,29 +355,64 @@ for _ in $(seq 1 120); do
 done
 [ "${REMOTE_RC}" = "0" ] || {
   docker exec "${CONTAINER}" cat "/opt/wander/state/logs/${NEW_RUN}.log" || true
-  fail "remote detached unit exited with code '${REMOTE_RC}' instead of 0"
+  fail "remote detached 5-module unit exited with code '${REMOTE_RC}' instead of 0"
 }
 if [ -n "${UNIT_SLICE}" ] && [ "${UNIT_SLICE}" != "system.slice" ]; then
   fail "expected unit slice system.slice, got ${UNIT_SLICE}"
 fi
-pass "Disconnect drill passed: local SSH SIGKILLed (local rc=${LOCAL_RC}), remote systemd-run unit (${UNIT_NAME} in ${UNIT_SLICE:-system.slice}) completed cleanly with exit_code=0"
+pass "Disconnect drill passed: local SSH SIGKILLed (local rc=${LOCAL_RC}), remote 5-module systemd-run unit (${UNIT_NAME} in ${UNIT_SLICE:-system.slice}) completed cleanly with exit_code=0"
 
 # ============================================================================
-# ASSERTION F: Combined `base + monitor` Full Verify All-Green + Zero Drift
+# ASSERTION H: Full 5-Module Live Routing, In-Place TLS Renewal (USR2), Verify All-Green & Zero Drift
 # ============================================================================
-log "Assertion F: Combined base + monitor full verify (all-green) + zero drift + /etc/nftables.conf untouched"
+log "Assertion H: Full 5-module verification (base + ingress + proxy + security + monitor) + in-place TLS renew + zero drift"
 wait_for_monitor_ready
+
+# 1. Verify aggregated firewall ports: TCP 22, 80, 443, 2222 allowed; 7000 NOT publicly opened (FRPS loopback with proxy!).
+NFT_LIVE="$(docker exec "${CONTAINER}" nft -n list table inet wander_fw)"
+echo "${NFT_LIVE}" | grep -q "tcp dport 22 accept" || fail "missing ssh port 22 in wander_fw"
+echo "${NFT_LIVE}" | grep -q "80" && echo "${NFT_LIVE}" | grep -q "443" && echo "${NFT_LIVE}" | grep -q "2222" || fail "missing aggregated ports 80/443/2222 in wander_fw:\n${NFT_LIVE}"
+if echo "${NFT_LIVE}" | grep -q "7000"; then
+  fail "FRPS port 7000 should NOT be opened publicly when proxy module is enabled (frp-over-xray)!"
+fi
+pass "base firewall auto-aggregated TCP [80, 443, 2222] + SSH 22 and kept FRPS 7000 loopback-only"
+
+# 2. Verify live HAProxy 443 SNI routing: static site, monitor vhost, and UA-aware subscription vhost.
+docker exec "${CONTAINER}" curl -kfsS --resolve www.sim1.wander.test:443:127.0.0.1 https://www.sim1.wander.test/ | grep -q "WANDer Sim Landing OK" || fail "HAProxy static site 443 SNI route failed"
+MON_REG_CODE="$(docker exec "${CONTAINER}" curl -ks -o /dev/null -w '%{http_code}' --resolve mon.sim1.wander.test:443:127.0.0.1 https://mon.sim1.wander.test/register)"
+[ "${MON_REG_CODE}" = "404" ] || fail "HAProxy monitor /register returned ${MON_REG_CODE}, want 404"
+
+SUB_TOKEN="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sub_token"])' "${CFG_FULL}/secrets/sim1.proxy.json")"
+SUB_ROOT_CODE="$(docker exec "${CONTAINER}" curl -ks -o /dev/null -w '%{http_code}' --resolve sub.sim1.wander.test:443:127.0.0.1 https://sub.sim1.wander.test/)"
+[ "${SUB_ROOT_CODE}" = "404" ] || fail "sub / must return 404, got ${SUB_ROOT_CODE}"
+docker exec "${CONTAINER}" curl -kfsS -A "clash-verge/2.0" --resolve sub.sim1.wander.test:443:127.0.0.1 "https://sub.sim1.wander.test/${SUB_TOKEN}" | grep -q "type: vless" || fail "sub Clash YAML failed"
+docker exec "${CONTAINER}" curl -kfsS -A "curl/8.0" --resolve sub.sim1.wander.test:443:127.0.0.1 "https://sub.sim1.wander.test/${SUB_TOKEN}" | base64 -d | grep -q "^vless://" || fail "sub Base64 VLESS failed"
+pass "HAProxy 443 SNI routing verified: monitor vhost (/register=404), static HTML site, and UA-aware subscription (Clash YAML + Base64 VLESS)"
+
+# 3. Verify `wander vps tls renew sim1 --force`: in-place .pem write preserves inode & USR2 reloads HAProxy without restart!
+PEM_INODE_BEFORE="$(docker exec "${CONTAINER}" stat -c '%i' /opt/wander/ingress/certs/mon.sim1.wander.test.pem)"
+HAP_STARTED_BEFORE="$(docker exec "${CONTAINER}" docker inspect -f '{{.State.StartedAt}}' vps-haproxy)"
+TLS_RENEW_OUT="$("${WANDER_BIN}" --config "${CFG_FULL}" vps tls renew sim1 --force --json)"
+echo "${TLS_RENEW_OUT}"
+echo "${TLS_RENEW_OUT}" | grep -q '"vps-haproxy"' || fail "expected vps-haproxy in reloaded list: ${TLS_RENEW_OUT}"
+PEM_INODE_AFTER="$(docker exec "${CONTAINER}" stat -c '%i' /opt/wander/ingress/certs/mon.sim1.wander.test.pem)"
+HAP_STARTED_AFTER="$(docker exec "${CONTAINER}" docker inspect -f '{{.State.StartedAt}}' vps-haproxy)"
+[ "${PEM_INODE_BEFORE}" = "${PEM_INODE_AFTER}" ] || fail "TLS renew changed .pem inode (${PEM_INODE_BEFORE} -> ${PEM_INODE_AFTER})!"
+[ "${HAP_STARTED_BEFORE}" = "${HAP_STARTED_AFTER}" ] || fail "vps-haproxy container restarted instead of zero-downtime USR2 reload!"
+pass "wander vps tls renew --force preserved .pem inode (${PEM_INODE_AFTER}) and reloaded vps-haproxy zero-downtime via USR2"
+
+# 4. Run full 5-module `wander vps verify` (all green) and `wander vps drift` (zero drift).
 start_tunnel
-"${WANDER_BIN}" --config "${CFG_COMBO}" vps verify sim1 --skip-dns
-DRIFT_COMBO="$("${WANDER_BIN}" --config "${CFG_COMBO}" vps drift sim1 --json)"
-echo "${DRIFT_COMBO}"
-echo "${DRIFT_COMBO}" | grep -q '"drifted": false' || fail "combined base+monitor drift expected false"
+"${WANDER_BIN}" --config "${CFG_FULL}" vps verify sim1 --skip-dns
+DRIFT_FULL="$("${WANDER_BIN}" --config "${CFG_FULL}" vps drift sim1 --json)"
+echo "${DRIFT_FULL}"
+echo "${DRIFT_FULL}" | grep -q '"drifted": false' || fail "full 5-module drift expected false: ${DRIFT_FULL}"
 
 # Verify manifest permissions and untouched /etc/nftables.conf.
 MANIFEST_MODE="$(docker exec "${CONTAINER}" stat -c '%a' /opt/wander/state/manifest.json)"
 [ "${MANIFEST_MODE}" = "600" ] || fail "manifest.json mode is ${MANIFEST_MODE}, want 600"
 FINAL_NFT_CONF_SHA="$(docker exec "${CONTAINER}" sha256sum /etc/nftables.conf | awk '{print $1}')"
 [ "${ORIG_NFT_CONF_SHA}" = "${FINAL_NFT_CONF_SHA}" ] || fail "/etc/nftables.conf was modified!"
-pass "Combined base+monitor verify ALL GREEN, drift ZERO, manifest 0600, /etc/nftables.conf untouched"
+pass "Full 5-module (base + ingress + proxy + security + monitor) verify ALL GREEN, drift ZERO, manifest 0600, /etc/nftables.conf untouched"
 
-log "ALL PHASE 1 E2E ASSERTIONS PASSED!"
+log "ALL PHASE 1 & PHASE 2 (5-MODULE) E2E ASSERTIONS PASSED!"

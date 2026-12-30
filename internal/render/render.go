@@ -103,6 +103,10 @@ func execTemplate(name string, data templateData) ([]byte, error) {
 
 // RenderNode renders the full self-contained monitoring bundle for one VPS node.
 func RenderNode(cfg *config.Config, configDir, nodeName string) (*Bundle, error) {
+	return renderMonitorBundle(cfg, configDir, nodeName, nil)
+}
+
+func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabledModules []string) (*Bundle, error) {
 	node, ok := cfg.Nodes[nodeName]
 	if !ok || node == nil {
 		return nil, fmt.Errorf("unknown node %q", nodeName)
@@ -154,6 +158,7 @@ func RenderNode(cfg *config.Config, configDir, nodeName string) (*Bundle, error)
 		return nil, fmt.Errorf("marshal DASH_SOURCES: %w", err)
 	}
 
+	useCaddy := node.EffectiveReverseProxy(enabledModules) == config.ReverseProxyCaddy
 	quotaBytes := int64(math.Round(node.QuotaGiB * 1024 * 1024 * 1024))
 	data := templateData{
 		NodeName:         nodeName,
@@ -163,7 +168,7 @@ func RenderNode(cfg *config.Config, configDir, nodeName string) (*Bundle, error)
 		Location:         node.Location,
 		QuotaBytes:       quotaBytes,
 		ResetDay:         node.ResetDay,
-		UseCaddy:         node.ReverseProxy == config.ReverseProxyCaddy,
+		UseCaddy:         useCaddy,
 		DashboardImage:   node.DashboardImage,
 		VMPort:           DefaultVMPort,
 		NodeExporterPort: DefaultNodeExporterPort,

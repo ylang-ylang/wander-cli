@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -152,13 +153,194 @@ func LoadNodeSecrets(configDir, nodeName string) (*NodeSecrets, error) {
 	return &sec, nil
 }
 
-// RemoveNodeSecrets deletes <node>.basic.json if present.
+// RemoveNodeSecrets deletes per-node secret files (<node>.basic.json, <node>.proxy.json, <node>.ingress.json) if present.
 func RemoveNodeSecrets(configDir, nodeName string) error {
-	path := NodeSecretsPath(configDir, nodeName)
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove node secrets %s: %w", path, err)
+	for _, p := range []string{
+		NodeSecretsPath(configDir, nodeName),
+		ProxySecretsPath(configDir, nodeName),
+		IngressSecretsPath(configDir, nodeName),
+	} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove node secrets %s: %w", p, err)
+		}
 	}
 	return nil
+}
+
+// ProxySecrets stores per-node Xray REALITY and subscription credentials in 0600 JSON.
+type ProxySecrets struct {
+	UUID              string            `json:"uuid"`
+	FRPUUID           string            `json:"frp_uuid"`
+	RealityPrivateKey string            `json:"reality_private_key"`
+	RealityPublicKey  string            `json:"reality_public_key"`
+	RealityShortID    string            `json:"reality_short_id"`
+	SubToken          string            `json:"sub_token"`
+	SlotUUIDs         map[string]string `json:"slot_uuids,omitempty"`
+}
+
+// IngressSecrets stores per-node FRPS token credentials in 0600 JSON.
+type IngressSecrets struct {
+	FRPToken string `json:"frp_token"`
+}
+
+func ProxySecretsPath(configDir, nodeName string) string {
+	return filepath.Join(configDir, DefaultSecretsDirName, nodeName+".proxy.json")
+}
+
+func IngressSecretsPath(configDir, nodeName string) string {
+	return filepath.Join(configDir, DefaultSecretsDirName, nodeName+".ingress.json")
+}
+
+func randomUUIDv4() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate uuid bytes: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// GenerateRealityX25519 generates a standard RFC 7748 X25519 keypair encoded with
+// base64.RawURLEncoding (matching `xray x25519`).
+func GenerateRealityX25519() (privateKey, publicKey string, err error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", fmt.Errorf("generate X25519 key: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.Bytes()),
+		base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()),
+		nil
+}
+
+// EnsureProxySecrets loads or auto-mints 0600 <node>.proxy.json, ensuring at least `slots`
+// named client slot UUIDs exist.
+func EnsureProxySecrets(configDir, nodeName string, slots int) (string, *ProxySecrets, bool, error) {
+	if err := ValidateNodeName(nodeName); err != nil {
+		return "", nil, false, err
+	}
+	if _, err := EnsureSecretsDir(configDir); err != nil {
+		return "", nil, false, err
+	}
+	path := ProxySecretsPath(configDir, nodeName)
+	var sec ProxySecrets
+	changed := false
+
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &sec); err != nil {
+			return "", nil, false, fmt.Errorf("parse proxy secrets %s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", nil, false, fmt.Errorf("read proxy secrets %s: %w", path, err)
+	} else {
+		changed = true
+	}
+
+	if sec.UUID == "" {
+		u, err := randomUUIDv4()
+		if err != nil {
+			return "", nil, false, err
+		}
+		sec.UUID = u
+		changed = true
+	}
+	if sec.FRPUUID == "" {
+		u, err := randomUUIDv4()
+		if err != nil {
+			return "", nil, false, err
+		}
+		sec.FRPUUID = u
+		changed = true
+	}
+	if sec.RealityPrivateKey == "" || sec.RealityPublicKey == "" {
+		priv, pub, err := GenerateRealityX25519()
+		if err != nil {
+			return "", nil, false, err
+		}
+		sec.RealityPrivateKey = priv
+		sec.RealityPublicKey = pub
+		changed = true
+	}
+	if sec.RealityShortID == "" {
+		sid, err := randomHex(4)
+		if err != nil {
+			return "", nil, false, err
+		}
+		sec.RealityShortID = sid
+		changed = true
+	}
+	if sec.SubToken == "" {
+		tok, err := randomURLSafe(24)
+		if err != nil {
+			return "", nil, false, err
+		}
+		sec.SubToken = tok
+		changed = true
+	}
+	if slots > 0 {
+		if sec.SlotUUIDs == nil {
+			sec.SlotUUIDs = make(map[string]string, slots)
+		}
+		for i := 1; i <= slots; i++ {
+			k := fmt.Sprintf("slot-%d", i)
+			if sec.SlotUUIDs[k] == "" {
+				u, err := randomUUIDv4()
+				if err != nil {
+					return "", nil, false, err
+				}
+				sec.SlotUUIDs[k] = u
+				changed = true
+			}
+		}
+	}
+
+	if changed {
+		payload, err := json.MarshalIndent(&sec, "", "  ")
+		if err != nil {
+			return "", nil, false, err
+		}
+		payload = append(payload, '\n')
+		if err := WritePrivateFile(path, payload); err != nil {
+			return "", nil, false, err
+		}
+	}
+	return path, &sec, changed, nil
+}
+
+// EnsureIngressSecrets loads or auto-mints 0600 <node>.ingress.json (FRPS token).
+func EnsureIngressSecrets(configDir, nodeName string) (string, *IngressSecrets, bool, error) {
+	if err := ValidateNodeName(nodeName); err != nil {
+		return "", nil, false, err
+	}
+	if _, err := EnsureSecretsDir(configDir); err != nil {
+		return "", nil, false, err
+	}
+	path := IngressSecretsPath(configDir, nodeName)
+	var sec IngressSecrets
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &sec); err != nil {
+			return "", nil, false, fmt.Errorf("parse ingress secrets %s: %w", path, err)
+		}
+		if strings.TrimSpace(sec.FRPToken) != "" {
+			return path, &sec, false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", nil, false, fmt.Errorf("read ingress secrets %s: %w", path, err)
+	}
+	tok, err := randomURLSafe(32)
+	if err != nil {
+		return "", nil, false, err
+	}
+	sec.FRPToken = tok
+	payload, err := json.MarshalIndent(&sec, "", "  ")
+	if err != nil {
+		return "", nil, false, err
+	}
+	payload = append(payload, '\n')
+	if err := WritePrivateFile(path, payload); err != nil {
+		return "", nil, false, err
+	}
+	return path, &sec, true, nil
 }
 
 // ResolveTokenPath resolves a potentially relative or ~-prefixed token file path against configDir.

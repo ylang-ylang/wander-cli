@@ -18,16 +18,20 @@ import (
 )
 
 const (
-	RemoteStateDir    = "/opt/wander/state"
-	RemoteRunsDir     = "/opt/wander/state/runs"
-	RemoteLogsDir     = "/opt/wander/state/logs"
-	RemoteManifest    = "/opt/wander/state/manifest.json"
-	RemoteBaseModDir  = "/opt/wander/base"
-	RemoteMonitorDir  = RemoteBaseDir // /opt/wander/mon
-	RemoteFWDir       = "/etc/wander-fw"
-	RemoteFWService   = "/etc/systemd/system/wander-fw.service"
-	RemoteJournalConf = "/etc/systemd/journald.conf.d/wander-limit.conf"
-	RemoteLogrotate   = "/etc/logrotate.d/wander"
+	RemoteStateDir     = "/opt/wander/state"
+	RemoteRunsDir      = "/opt/wander/state/runs"
+	RemoteLogsDir      = "/opt/wander/state/logs"
+	RemoteManifest     = "/opt/wander/state/manifest.json"
+	RemoteBaseModDir   = "/opt/wander/base"
+	RemoteIngressDir   = "/opt/wander/ingress"
+	RemoteProxyDir     = "/opt/wander/proxy"
+	RemoteSecurityDir  = "/opt/wander/security"
+	RemoteMonitorDir   = RemoteBaseDir // /opt/wander/mon
+	RemoteFWDir        = "/etc/wander-fw"
+	RemoteFWService    = "/etc/systemd/system/wander-fw.service"
+	RemoteJournalConf  = "/etc/systemd/journald.conf.d/wander-limit.conf"
+	RemoteLogrotate    = "/etc/logrotate.d/wander"
+	RemoteEndlesshRot  = "/etc/logrotate.d/wander-endlessh"
 )
 
 // ModuleUpOptions controls modular deployment execution over SSH.
@@ -108,19 +112,11 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 		return nil
 	}
 
-	hasBase := false
-	hasMonitor := false
 	useCaddy := false
 	modNames := make([]string, 0, len(bundles))
 
 	for _, mb := range bundles {
 		modNames = append(modNames, mb.Module)
-		if mb.Module == module.Base {
-			hasBase = true
-		}
-		if mb.Module == module.Monitor {
-			hasMonitor = true
-		}
 		for _, f := range mb.Files {
 			if mb.Module == module.Monitor && f.Name == "Caddyfile" {
 				useCaddy = true
@@ -143,7 +139,7 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 		}
 	}
 
-	runScript := buildRemoteRunScript(nodeName, runID, unitName, modNames, hasBase, hasMonitor, useCaddy, confirmFW)
+	runScript := buildRemoteRunScript(nodeName, runID, unitName, modNames, useCaddy, confirmFW)
 	if err := writeEntry("run.sh", 0o700, []byte(runScript)); err != nil {
 		return nil, err
 	}
@@ -154,7 +150,7 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 	return buf.Bytes(), nil
 }
 
-func buildRemoteRunScript(nodeName, runID, unitName string, modNames []string, hasBase, hasMonitor, useCaddy, confirmFW bool) string {
+func buildRemoteRunScript(nodeName, runID, unitName string, modNames []string, useCaddy, confirmFW bool) string {
 	confirmFlag := "0"
 	if confirmFW {
 		confirmFlag = "1"
@@ -260,8 +256,10 @@ echo "[wander] starting deploy run=${RUN_ID} unit=${UNIT_NAME} node=${NODE_NAME}
 		RemoteStateDir, RemoteRunsDir, RemoteLogsDir,
 		RemoteStateDir, RemoteManifest)
 
-	if hasBase {
-		fmt.Fprintf(&sb, `
+	for _, mod := range modNames {
+		switch mod {
+		case module.Base:
+			fmt.Fprintf(&sb, `
 echo "[wander] applying module: base"
 mkdir -p %[1]s
 chmod 0700 %[1]s
@@ -272,10 +270,34 @@ WANDER_BASE_DIR=%[1]s WANDER_CONFIRM_FW=%[2]s /bin/bash %[1]s/apply-base.sh
 update_manifest "${RUN_DIR}/meta/base.json"
 echo "[wander] module base applied"
 `, RemoteBaseModDir, confirmFlag)
-	}
 
-	if hasMonitor {
-		fmt.Fprintf(&sb, `
+		case module.Security:
+			fmt.Fprintf(&sb, `
+echo "[wander] applying module: security"
+mkdir -p %[1]s
+chmod 0700 %[1]s
+cp -a "${RUN_DIR}/security/." %[1]s/
+chmod 0700 %[1]s/apply-security.sh
+/bin/bash %[1]s/apply-security.sh
+update_manifest "${RUN_DIR}/meta/security.json"
+echo "[wander] module security applied"
+`, RemoteSecurityDir)
+
+		case module.Proxy:
+			fmt.Fprintf(&sb, `
+echo "[wander] applying module: proxy"
+mkdir -p %[1]s
+chmod 0700 %[1]s
+cp -a "${RUN_DIR}/proxy/." %[1]s/
+chmod 0700 %[1]s/apply-proxy.sh
+chmod 0600 %[1]s/xray/config.json
+/bin/bash %[1]s/apply-proxy.sh
+update_manifest "${RUN_DIR}/meta/proxy.json"
+echo "[wander] module proxy applied"
+`, RemoteProxyDir)
+
+		case module.Monitor:
+			fmt.Fprintf(&sb, `
 echo "[wander] applying module: monitor"
 mkdir -p %[1]s %[1]s/data/vm %[1]s/data/vm-gate %[1]s/data/traffic-exporter %[1]s/data/caddy/data %[1]s/data/caddy/config
 chmod 0700 %[1]s %[1]s/data %[1]s/data/vm %[1]s/data/vm-gate %[1]s/data/traffic-exporter
@@ -288,6 +310,19 @@ docker compose -f %[1]s/compose.yaml ps
 update_manifest "${RUN_DIR}/meta/monitor.json"
 echo "[wander] module monitor applied"
 `, RemoteMonitorDir, caddyCleanup)
+
+		case module.Ingress:
+			fmt.Fprintf(&sb, `
+echo "[wander] applying module: ingress"
+mkdir -p %[1]s
+chmod 0700 %[1]s
+cp -a "${RUN_DIR}/ingress/." %[1]s/
+chmod 0700 %[1]s/apply-ingress.sh %[1]s/renew-tls.sh
+/bin/bash %[1]s/apply-ingress.sh
+update_manifest "${RUN_DIR}/meta/ingress.json"
+echo "[wander] module ingress applied"
+`, RemoteIngressDir)
+		}
 	}
 
 	sb.WriteString(`echo "[wander] deploy complete"` + "\n")
@@ -440,4 +475,51 @@ func extractFirewallStatus(output string) string {
 		}
 	}
 	return ""
+}
+
+// TLSRenewResult holds the structured output of `wander vps tls renew`.
+type TLSRenewResult struct {
+	Node     string            `json:"node"`
+	Host     string            `json:"host"`
+	TLSMode  string            `json:"tls_mode"`
+	Certs    map[string]string `json:"certs"`
+	Reloaded []string          `json:"reloaded"`
+}
+
+// RenewTLS invokes `/opt/wander/ingress/renew-tls.sh` on a node with ingress enabled.
+func RenewTLS(ctx context.Context, runner Runner, node *config.NodeConfig, nodeName string, force bool) (*TLSRenewResult, error) {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	remoteCmd := RemoteIngressDir + "/renew-tls.sh"
+	if force {
+		remoteCmd += " --force"
+	}
+	args, err := SSHArgs(node, remoteCmd)
+	if err != nil {
+		return nil, err
+	}
+	stdout, stderr, err := runner.Run(ctx, args, nil)
+	if err != nil {
+		msg := strings.TrimSpace(stderr)
+		if msg == "" {
+			msg = strings.TrimSpace(stdout)
+		}
+		return nil, fmt.Errorf("tls renew on %s (%s): %w (%s)", nodeName, node.Host, err, msg)
+	}
+	var parsed struct {
+		TLSMode  string            `json:"tls_mode"`
+		Certs    map[string]string `json:"certs"`
+		Reloaded []string          `json:"reloaded"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &parsed); err != nil {
+		return nil, fmt.Errorf("parse tls renew output on %s: %w (output: %q)", nodeName, err, strings.TrimSpace(stdout))
+	}
+	return &TLSRenewResult{
+		Node:     nodeName,
+		Host:     node.Host,
+		TLSMode:  parsed.TLSMode,
+		Certs:    parsed.Certs,
+		Reloaded: parsed.Reloaded,
+	}, nil
 }

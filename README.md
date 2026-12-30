@@ -1,6 +1,6 @@
 # wander
 
-Modular, decentralized VPS infrastructure & monitoring CLI from WANDer — compose independent node modules (`base`, `monitor`, with `ingress`/`proxy`/`security` planned next), deploy safely over SSH via detached `systemd-run` (`system.slice`), audit live drift read-only, and automate Cloudflare DNS, per-node `0600` Basic Auth secrets, and symmetric multi-node peer federation.
+Modular, decentralized VPS infrastructure & monitoring CLI from WANDer — freely compose 5 independent node modules (`base`, `ingress`, `proxy`, `security`, `monitor`), deploy safely over SSH via detached `systemd-run` (`system.slice`), audit live drift read-only, manage autonomous TLS renewals, and automate Cloudflare DNS, per-node `0600` secrets, and symmetric multi-node peer federation.
 
 ## Install
 
@@ -47,17 +47,18 @@ wander node add \
 wander dns sync --dry-run
 wander dns sync
 
-# 5. Render or deploy independent modules (solo base, solo monitor, or combined base+monitor)
-wander vps render all --modules base,monitor --out ./rendered
-wander vps up us1 --modules base                # first firewall apply arms 180s auto-rollback watchdog
-wander vps up us1 --modules base --confirm-fw   # verify SSH, then persist /etc/wander-fw + wander-fw.service
-wander vps up all --modules base,monitor --confirm-fw
+# 5. Render or deploy any independent module subset (base, ingress, proxy, security, monitor)
+wander vps render all --modules base,ingress,proxy,security,monitor --out ./rendered
+wander vps up us1 --modules base                              # first firewall apply arms 180s auto-rollback watchdog
+wander vps up us1 --modules base --confirm-fw                 # verify SSH, then persist /etc/wander-fw + wander-fw.service
+wander vps up all --confirm-fw                                # deploy all modules declared on each node
+wander vps tls renew all                                      # trigger in-place TLS renewal + zero-downtime HAProxy USR2 reload
 
 # Standalone v0.1.0-compatible monitor shortcuts remain 100% supported:
 wander vps mon render all --out ./rendered
 wander vps mon up all
 
-# 6. Verify host baseline & monitoring stack, and audit read-only drift
+# 6. Verify all enabled modules and audit read-only drift
 wander vps verify all
 wander vps drift all --json
 
@@ -111,10 +112,12 @@ watchdog_seconds = 180
 journal_max_use = "100M"
 ```
 
-Modules are **independent and freely composable** (no forced linear dependency chain):
-- `modules = ["monitor"]` runs standalone without touching host firewall rules.
-- `modules = ["base"]` runs standalone, opening only `sshd_port` (plus any explicit `allowed_tcp_ports`/`allowed_udp_ports`).
-- Combining `modules = ["base", "monitor"]` enables optional synergy: `base` automatically aggregates public ports declared by other enabled modules (e.g., `80, 443` when `reverse_proxy = "caddy"`, or none when `reverse_proxy = "none"`).
+Modules are **independent and freely composable** (zero forced linear dependency chain):
+- **`base`**: SSH listen-port preflight fail-fast, independent `table inet wander_fw` (never touches `/etc/nftables.conf`), `DOCKER-USER` DROP catch-all, 180s watchdog + `--confirm-fw` persistence, `journald` 100M cap + `logrotate`, conflict host service & orphan container cleanup. Automatically aggregates public TCP/UDP ports declared by every other enabled module on the node.
+- **`ingress`**: Unified `:443` SNI HAProxy router + `:80` 301 redirect + loopback TLS vhosts + optional `bwlim`, `lego` DNS-01 or `selfsigned` TLS with in-place `.pem` inode preservation & zero-downtime `kill -USR2 1` reload (`wander-tls-renew.timer` + `wander vps tls renew`), TLS-enforced `vps-frps` (auto-loopback when `proxy` is enabled for `frp-over-xray`), optional `vps-derper` and static HTML sites.
+- **`proxy`**: `vps-xray` (VLESS + REALITY with auto-minted `0600` X25519 keys/UUIDs, whole-directory bind mounts with zero anonymous Docker volumes, `xray run -test` preflight; listens directly on `:443` standalone or `127.0.0.1:10443` behind `ingress`) + optional UA-aware `vps-xray-sub` (generic Clash YAML / Base64 VLESS with user-supplied rules).
+- **`security`**: Containerized `vps-crowdsec` (`127.0.0.1:8081` LAPI, lightweight 30s `wget` healthcheck, `/var/log:/var/log/host:ro` directory mount preventing logrotate inode drift, default `DISABLE_COLLECTIONS` pruning unused HTTP collections, auto-disables legacy host `crowdsec.service`), optional host `crowdsec-firewall-bouncer`, and optional multi-port `vps-endlessh` honeypot (auto-avoids host `sshd_port` + `logrotate`).
+- **`monitor`**: Decentralized `VictoriaMetrics` + `node_exporter` + `traffic-exporter` + hardened `vm-gate` + federated dashboard. Runs standalone with Caddy (`v0.1.0` compatible) or automatically integrates behind HAProxy (`reverse_proxy = "haproxy"`) when `ingress` is enabled on the same node.
 
 Set `reverse_proxy = "none"` to omit Caddy and integrate loopback `127.0.0.1:8481` behind an existing HAProxy or Nginx reverse proxy.
 

@@ -22,6 +22,10 @@ type Spec struct {
 	Description string
 }
 
+// Apply order when multiple independent modules are deployed together:
+// base (host firewall/logging) -> security (CrowdSec/Endlessh) -> proxy (Xray) ->
+// monitor (VM/gate/dashboard) -> ingress (HAProxy/TLS/FRPS/DERP fronting backends).
+// Modules have ZERO forced dependencies: any subset may be enabled independently.
 var catalog = []Spec{
 	{
 		Name:        Base,
@@ -30,28 +34,28 @@ var catalog = []Spec{
 		Description: "Host baseline: SSH port preflight, nftables wander_fw, DOCKER-USER DROP, journald/logrotate, conflict & orphan cleanup, manifest",
 	},
 	{
-		Name:        Ingress,
+		Name:        Security,
 		Order:       20,
-		Implemented: false,
-		Description: "Shared 443 SNI ingress router (planned Phase 2)",
+		Implemented: true,
+		Description: "Containerized CrowdSec LAPI (:8081, /var/log dir mount, 30s wget healthcheck), optional bouncer, and multi-port Endlessh honeypot",
 	},
 	{
 		Name:        Proxy,
 		Order:       30,
-		Implemented: false,
-		Description: "Proxy workload module (planned Phase 2)",
-	},
-	{
-		Name:        Security,
-		Order:       40,
-		Implemented: false,
-		Description: "Containerized security / intrusion defense module (planned Phase 2)",
+		Implemented: true,
+		Description: "Xray REALITY proxy (auto X25519/UUID, whole-dir bind mounts, standalone :443 or behind ingress) and optional UA-aware subscription server",
 	},
 	{
 		Name:        Monitor,
+		Order:       40,
+		Implemented: true,
+		Description: "Decentralized monitoring stack: VictoriaMetrics, node_exporter, traffic-exporter, vm-gate, dashboard, Caddy or HAProxy ingress",
+	},
+	{
+		Name:        Ingress,
 		Order:       50,
 		Implemented: true,
-		Description: "Decentralized monitoring stack: VictoriaMetrics, node_exporter, traffic-exporter, vm-gate, dashboard, optional Caddy",
+		Description: "Shared 443 SNI HAProxy router, lego/selfsigned TLS + systemd renew timer, TLS-enforced FRPS, optional DERPer and static HTML sites",
 	},
 }
 
@@ -88,7 +92,7 @@ func Normalize(raw string) (string, error) {
 	case Monitor, "mon":
 		return Monitor, nil
 	default:
-		return "", fmt.Errorf("unknown module %q (supported: base, monitor; planned: ingress, proxy, security)", raw)
+		return "", fmt.Errorf("unknown module %q (supported: base, ingress, proxy, security, monitor)", raw)
 	}
 }
 
@@ -106,8 +110,8 @@ func Lookup(raw string) (Spec, error) {
 	return Spec{}, fmt.Errorf("unknown module %q", raw)
 }
 
-// SortAndValidate deduplicates, validates (requiring implemented modules), and sorts
-// independent modules into deterministic apply order without adding unselected modules.
+// SortAndValidate deduplicates, validates, and sorts independent modules into
+// deterministic apply order without pulling in any unselected modules.
 func SortAndValidate(names []string) ([]string, error) {
 	seen := make(map[string]bool, len(names))
 	specs := make([]Spec, 0, len(names))
@@ -121,7 +125,7 @@ func SortAndValidate(names []string) ([]string, error) {
 			return nil, err
 		}
 		if !sp.Implemented {
-			return nil, fmt.Errorf("module %q is not implemented yet in this release (implemented: %s)", sp.Name, strings.Join(ImplementedNames(), ", "))
+			return nil, fmt.Errorf("module %q is not implemented yet (implemented: %s)", sp.Name, strings.Join(ImplementedNames(), ", "))
 		}
 		if seen[sp.Name] {
 			continue

@@ -190,10 +190,11 @@ Commands:
   init                       Initialize wander.toml and 0700 secrets/ directory
   node add|list|rm           Manage declarative nodes and 0600 per-node secrets
   dns sync                   Sync Cloudflare A/AAAA records (proxied=false)
-  vps render <node|all>      Render selected independent modules (--modules base,monitor)
+  vps render <node|all>      Render selected independent modules (--modules base,ingress,proxy,security,monitor)
   vps up <node|all>          Deploy selected modules via detached systemd-run (or --foreground)
   vps drift <node|all>       Read-only SSH drift audit for selected modules
-  vps verify <node|all>      Verify selected modules (base host checks and/or monitor HTTP/DNS)
+  vps verify <node|all>      Verify selected modules (host modules + monitor HTTP/DNS)
+  vps tls renew <node|all>   Trigger TLS renewal & zero-downtime HAProxy USR2 reload (ingress module)
   vps mon render <node|all>  Shortcut: render standalone monitor bundle (v0.1.0 compatible)
   vps mon up <node|all>      Shortcut: deploy standalone monitor bundle (v0.1.0 compatible)
   vps creds <node>           Read bootstrapped initial admin password over SSH
@@ -665,14 +666,16 @@ func (a *App) cmdVPS(ctx context.Context, globalCfg string, args []string) error
 		fmt.Fprintf(a.Stderr, `Usage: wander vps <subcommand> [flags]
 
 Subcommands:
-  render <node|all> [--modules base,monitor] --out <dir>
+  render <node|all> [--modules base,ingress,proxy,security,monitor] --out <dir>
                                      Render independent module bundles
-  up <node|all> [--modules base,monitor] [--dry-run] [--foreground] [--skip-dns] [--confirm-fw]
+  up <node|all> [--modules ...] [--dry-run] [--foreground] [--skip-dns] [--confirm-fw]
                                      Deploy independent modules via detached systemd-run
-  drift <node|all> [--modules base,monitor] [--json]
+  drift <node|all> [--modules ...] [--json]
                                      Read-only SSH drift audit for selected modules
-  verify <node|all> [--modules base,monitor] [--scheme https|http] [--skip-dns] [--json]
-                                     Verify selected modules (base host baseline and/or monitor HTTP/DNS)
+  verify <node|all> [--modules ...] [--scheme https|http] [--skip-dns] [--json]
+                                     Verify selected modules (host modules and/or monitor HTTP/DNS)
+  tls renew <node|all> [--force] [--json]
+                                     Renew managed TLS certs in-place and reload HAProxy via USR2
   mon render <node|all> --out <dir>  Shortcut: render standalone monitor bundle (v0.1.0 compatible)
   mon up <node|all>                  Shortcut: deploy standalone monitor bundle (v0.1.0 compatible)
   creds <node>                       Read bootstrapped initial admin password over SSH
@@ -689,6 +692,8 @@ Subcommands:
 		return a.cmdVPSUp(ctx, globalCfg, args[1:])
 	case "drift":
 		return a.cmdVPSDrift(ctx, globalCfg, args[1:])
+	case "tls":
+		return a.cmdVPSTLS(ctx, globalCfg, args[1:])
 	case "mon":
 		return a.cmdVPSMon(ctx, globalCfg, args[1:])
 	case "verify":
@@ -696,8 +701,85 @@ Subcommands:
 	case "creds":
 		return a.cmdVPSCreds(ctx, globalCfg, args[1:])
 	default:
-		return fmt.Errorf("unknown vps subcommand %q (expected render, up, drift, verify, mon, or creds)", args[0])
+		return fmt.Errorf("unknown vps subcommand %q (expected render, up, drift, verify, tls, mon, or creds)", args[0])
 	}
+}
+
+func (a *App) cmdVPSTLS(ctx context.Context, globalCfg string, args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintf(a.Stderr, `Usage: wander vps tls <subcommand> [flags]
+
+Subcommands:
+  renew <node|all> [--force] [--json]   Run remote ingress TLS renewal (in-place .pem + HAProxy USR2 reload)
+`)
+		if len(args) == 0 {
+			return &exitCodeError{code: 2}
+		}
+		return nil
+	}
+	if args[0] != "renew" {
+		return fmt.Errorf("unknown vps tls subcommand %q (expected renew)", args[0])
+	}
+
+	fs := flag.NewFlagSet("vps tls renew", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	cfgFlag := fs.String("config", globalCfg, "config path override")
+	force := fs.Bool("force", false, "force renewal even if certificates are not near expiry")
+	asJSON := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: wander vps tls renew <node|all> [--force] [--json]\n")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFlexible(fs, args[1:]); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: wander vps tls renew <node|all> [--force] [--json]")
+	}
+	target := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+
+	paths, err := config.ResolvePaths(*cfgFlag)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		return err
+	}
+	nodes, err := cfg.ResolveVPSNodes(target)
+	if err != nil {
+		return err
+	}
+
+	results := make([]*deploy.TLSRenewResult, 0, len(nodes))
+	for _, name := range nodes {
+		node := cfg.Nodes[name]
+		if !module.Contains(node.Modules, module.Ingress) && node.Ingress == nil {
+			if target == "all" {
+				continue
+			}
+			return fmt.Errorf("node %q does not have the ingress module enabled", name)
+		}
+		res, err := deploy.RenewTLS(ctx, a.SSHRunner, node, name, *force)
+		if err != nil {
+			return err
+		}
+		results = append(results, res)
+	}
+	if len(results) == 0 {
+		return errors.New("no nodes with ingress module enabled")
+	}
+
+	if *asJSON {
+		return a.writeJSON(results)
+	}
+	for _, r := range results {
+		fmt.Fprintf(a.Stdout, "TLS renew %s (%s) mode=%s reloaded=[%s]\n", r.Node, r.Host, r.TLSMode, strings.Join(r.Reloaded, ","))
+		for dom, st := range r.Certs {
+			fmt.Fprintf(a.Stdout, "  - %-32s %s\n", dom, st)
+		}
+	}
+	return nil
 }
 
 func resolvePortContext(node *config.NodeConfig, selected []string) []string {
@@ -1247,16 +1329,22 @@ func (a *App) cmdVPSVerify(ctx context.Context, globalCfg string, args []string)
 			Domain: node.Domain,
 			OK:     true,
 		}
-		if module.Contains(selected, module.Base) {
-			baseBundle, err := render.RenderBaseModule(cfg, name, portCtx)
+		var hostMods []string
+		for _, m := range selected {
+			if m != module.Monitor {
+				hostMods = append(hostMods, m)
+			}
+		}
+		if len(hostMods) > 0 {
+			hostBundles, err := render.RenderModules(cfg, paths.ConfigDir, name, hostMods, portCtx)
 			if err != nil {
 				return err
 			}
-			baseChecks, err := deploy.VerifyBaseModule(ctx, a.SSHRunner, node, baseBundle, portCtx)
+			hostChecks, err := deploy.VerifyHostModules(ctx, a.SSHRunner, node, hostBundles, portCtx)
 			if err != nil {
 				return err
 			}
-			for _, c := range baseChecks {
+			for _, c := range hostChecks {
 				rep.Checks = append(rep.Checks, c)
 				if !c.OK {
 					rep.OK = false

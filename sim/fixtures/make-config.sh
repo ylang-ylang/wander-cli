@@ -139,6 +139,144 @@ journal_max_use = "100M"
 EOF
     ;;
 
+  solo-proxy)
+    cat > "${OUT_DIR}/wander.toml" <<EOF
+base_domain = "wander.test"
+
+[dns]
+provider = "cloudflare"
+zone_id = ""
+token_file = "secrets/cloudflare.token"
+
+[nodes.sim1]
+type = "vps"
+host = "127.0.0.1"
+ssh_user = "root"
+ssh_port = 2221
+ssh_key = "${SSH_KEY}"
+public_ip = "127.0.0.1"
+modules = ["proxy"]
+
+[nodes.sim1.proxy]
+server_name = "relay.sim1.wander.test"
+public_port = 443
+EOF
+    ;;
+
+  solo-security)
+    cat > "${OUT_DIR}/wander.toml" <<EOF
+base_domain = "wander.test"
+
+[dns]
+provider = "cloudflare"
+zone_id = ""
+token_file = "secrets/cloudflare.token"
+
+[nodes.sim1]
+type = "vps"
+host = "127.0.0.1"
+ssh_user = "root"
+ssh_port = 2221
+ssh_key = "${SSH_KEY}"
+public_ip = "127.0.0.1"
+modules = ["security"]
+
+[nodes.sim1.base]
+sshd_port = 22
+
+[nodes.sim1.security]
+lapi_port = 8081
+
+[nodes.sim1.security.endlessh]
+enabled = true
+ports = [22, 2222]
+delay_ms = 5000
+max_clients = 16
+EOF
+    ;;
+
+  full-5-modules)
+    cat > "${OUT_DIR}/wander.toml" <<EOF
+base_domain = "wander.test"
+
+[dns]
+provider = "cloudflare"
+zone_id = ""
+token_file = "secrets/cloudflare.token"
+
+[nodes.sim1]
+type = "vps"
+host = "127.0.0.1"
+ssh_user = "root"
+ssh_port = 2221
+ssh_key = "${SSH_KEY}"
+public_ip = "127.0.0.1"
+domain = "mon.sim1.wander.test"
+provider = "sim"
+location = "Local"
+quota_gib = 500
+reset_day = 1
+reverse_proxy = "haproxy"
+dashboard_image = "${DASHBOARD_IMAGE}"
+peers = []
+endpoint_url = "${ENDPOINT_URL}"
+modules = ["base", "ingress", "proxy", "security", "monitor"]
+
+[nodes.sim1.base]
+firewall_enabled = true
+sshd_port = 22
+watchdog_seconds = 180
+journal_max_use = "100M"
+
+[nodes.sim1.ingress]
+public_http_port = 80
+public_https_port = 443
+management_port = 8404
+tls_mode = "selfsigned"
+xray_max_conns = 128
+xray_upload_bps = 10485760
+xray_download_bps = 20971520
+
+[nodes.sim1.ingress.frps]
+enabled = true
+bind_port = 7000
+
+[[nodes.sim1.ingress.frps.services]]
+name = "demo"
+sni = ["demo.sim1.wander.test"]
+remote_port = 18080
+
+[[nodes.sim1.ingress.static_sites]]
+name = "landing"
+hostnames = ["www.sim1.wander.test"]
+html = "<!doctype html><html><body><h1>WANDer Sim Landing OK</h1></body></html>"
+
+[nodes.sim1.proxy]
+server_name = "relay.sim1.wander.test"
+internal_port = 10443
+fallback_port = 18443
+
+[nodes.sim1.proxy.subscription]
+enabled = true
+domain = "sub.sim1.wander.test"
+backend_port = 18482
+vhost_port = 18483
+
+[nodes.sim1.security]
+lapi_port = 8081
+
+[nodes.sim1.security.bouncer]
+enabled = true
+mode = "nftables"
+
+[nodes.sim1.security.endlessh]
+enabled = true
+ports = [22, 2222]
+delay_ms = 5000
+max_clients = 16
+EOF
+    ;;
+
   *)
     echo "unknown scenario: ${SCENARIO}" >&2
     exit 2

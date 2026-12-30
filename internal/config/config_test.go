@@ -257,3 +257,154 @@ func TestIndependentModulesConfigAndPortAggregation(t *testing.T) {
 		t.Fatalf("reloaded c1 modules = %v, want [base monitor]", reloaded.Nodes["c1"].Modules)
 	}
 }
+
+func TestPhase2ModulesConfigSecretsPortAggregationAndEndlesshSafety(t *testing.T) {
+	tmp := t.TempDir()
+	paths, _ := ResolvePaths(tmp)
+	cfg, err := Init(paths, "example.com", "", "", false)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Full 5-module node:
+	// - sshd_port=22
+	// - endlessh specifies [22, 2222, 2200] -> must auto-filter out 22!
+	// - ingress has FRPS (auto-loopback because proxy is enabled -> port 7000 NOT opened publicly!)
+	//   + DERP STUN UDP 3478 + static site
+	// - monitor has reverse_proxy="caddy" -> auto-upgrades to "haproxy" when ingress is enabled!
+	n := &NodeConfig{
+		Type:         NodeTypeVPS,
+		Host:         "203.0.113.50",
+		SSHPort:      2221,
+		ReverseProxy: ReverseProxyCaddy,
+		Modules:      []string{"base", "ingress", "proxy", "security", "monitor"},
+		Base:         &BaseModuleConfig{SSHDPort: 22},
+		Ingress: &IngressModuleConfig{
+			TLSMode: TLSModeSelfSigned,
+			FRPS: &FRPSConfig{
+				Services: []FRPServiceConfig{
+					{Name: "app", SNI: []string{"app.example.com"}, RemotePort: 18080},
+				},
+			},
+			DERP: &DERPConfig{
+				Enabled:  true,
+				Hostname: "derp.example.com",
+				STUNPort: 3478,
+			},
+			StaticSites: []StaticSiteConfig{
+				{Name: "landing", Hostnames: []string{"www.example.com"}},
+			},
+		},
+		Proxy: &ProxyModuleConfig{
+			ClientSlots: 2,
+			Subscription: &SubscriptionConfig{
+				Enabled: true,
+			},
+		},
+		Security: &SecurityModuleConfig{
+			Endlessh: &EndlesshConfig{
+				Enabled: true,
+				Ports:   []int{22, 2222, 2200},
+			},
+		},
+	}
+	if err := n.ApplyDefaults("full5", cfg.BaseDomain); err != nil {
+		t.Fatalf("ApplyDefaults: %v", err)
+	}
+	if err := n.Validate("full5"); err != nil {
+		t.Fatalf("Validate: %v", err)
+	}
+
+	// 1. Endlessh auto-filtered out sshd_port (22) and added crowdsecurity/endlessh collection.
+	secCfg := n.EffectiveSecurityConfig()
+	if len(secCfg.Endlessh.Ports) != 2 || secCfg.Endlessh.Ports[0] != 2200 || secCfg.Endlessh.Ports[1] != 2222 {
+		t.Fatalf("endlessh ports = %v, want [2200 2222] (22 must be filtered)", secCfg.Endlessh.Ports)
+	}
+	hasEndlesshCol := false
+	for _, c := range secCfg.Collections {
+		if c == "crowdsecurity/endlessh" {
+			hasEndlesshCol = true
+		}
+	}
+	if !hasEndlesshCol {
+		t.Fatalf("expected crowdsecurity/endlessh in collections: %v", secCfg.Collections)
+	}
+	if len(secCfg.DisableCollections) == 0 {
+		t.Fatal("expected default DISABLE_COLLECTIONS to drop retired HTTP collections")
+	}
+
+	// 2. FRPS defaults to loopback when proxy is enabled; EffectiveReverseProxy upgrades to haproxy.
+	inCfg := n.EffectiveIngressConfig(n.Modules)
+	if inCfg.FRPS == nil || inCfg.FRPS.BindLoopback == nil || !*inCfg.FRPS.BindLoopback {
+		t.Fatalf("expected FRPS BindLoopback=true when proxy is enabled")
+	}
+	if got := n.EffectiveReverseProxy(n.Modules); got != ReverseProxyHAProxy {
+		t.Fatalf("EffectiveReverseProxy with ingress = %q, want haproxy", got)
+	}
+	if got := n.EffectiveReverseProxy([]string{"monitor"}); got != ReverseProxyCaddy {
+		t.Fatalf("EffectiveReverseProxy solo monitor = %q, want caddy", got)
+	}
+
+	// 3. Port aggregation across all 5 modules: TCP [80, 443, 2200, 2222] (NO 7000 since FRPS loopback!), UDP [3478].
+	tcp, udp := n.AggregateFirewallPorts(n.Modules)
+	wantTCP := []int{80, 443, 2200, 2222}
+	if len(tcp) != len(wantTCP) {
+		t.Fatalf("tcp ports = %v, want %v", tcp, wantTCP)
+	}
+	for i := range wantTCP {
+		if tcp[i] != wantTCP[i] {
+			t.Fatalf("tcp[%d] = %d, want %d (all=%v)", i, tcp[i], wantTCP[i], tcp)
+		}
+	}
+	if len(udp) != 1 || udp[0] != 3478 {
+		t.Fatalf("udp ports = %v, want [3478]", udp)
+	}
+
+	// 4. Without proxy, FRPS binds publicly -> 7000 included in TCP ports.
+	tcpNoProxy, _ := n.AggregateFirewallPorts([]string{"base", "ingress"})
+	found7000 := false
+	for _, p := range tcpNoProxy {
+		if p == 7000 {
+			found7000 = true
+		}
+	}
+	if !found7000 {
+		t.Fatalf("expected FRPS port 7000 open when proxy is not enabled, got %v", tcpNoProxy)
+	}
+
+	// 5. Proxy & Ingress secret auto-minting (0600, X25519 keypair, UUIDv4, slots, FRPS token).
+	pPath, pSec, minted, err := EnsureProxySecrets(paths.ConfigDir, "full5", 2)
+	if err != nil || !minted {
+		t.Fatalf("EnsureProxySecrets: minted=%v err=%v", minted, err)
+	}
+	if len(pSec.RealityPrivateKey) < 40 || len(pSec.RealityPublicKey) < 40 || len(pSec.RealityShortID) != 8 || len(pSec.SlotUUIDs) != 2 {
+		t.Fatalf("unexpected proxy secrets shape: %+v", pSec)
+	}
+	if info, err := os.Stat(pPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("proxy secrets perm = %o (err=%v), want 0600", info.Mode().Perm(), err)
+	}
+	iPath, iSec, iMinted, err := EnsureIngressSecrets(paths.ConfigDir, "full5")
+	if err != nil || !iMinted || len(iSec.FRPToken) < 32 {
+		t.Fatalf("EnsureIngressSecrets: minted=%v err=%v", iMinted, err)
+	}
+	if info, err := os.Stat(iPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("ingress secrets perm = %o (err=%v), want 0600", info.Mode().Perm(), err)
+	}
+
+	// 6. TOML round-trip preserves all extended module configs with zero secrets.
+	cfg.Nodes["full5"] = n
+	if err := cfg.Save(paths.ConfigFile); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	raw, _ := os.ReadFile(paths.ConfigFile)
+	if strings.Contains(string(raw), pSec.RealityPrivateKey) || strings.Contains(string(raw), iSec.FRPToken) {
+		t.Fatal("wander.toml leaked proxy or ingress secrets!")
+	}
+	reloaded, err := Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("Load reloaded: %v", err)
+	}
+	if reloaded.Nodes["full5"].Ingress == nil || reloaded.Nodes["full5"].Proxy == nil || reloaded.Nodes["full5"].Security == nil {
+		t.Fatal("expected extended module blocks to survive TOML round-trip")
+	}
+}

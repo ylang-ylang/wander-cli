@@ -35,24 +35,32 @@ type NodeDriftReport struct {
 
 // hostSnapshot is the read-only JSON payload emitted by the remote inspection script.
 type hostSnapshot struct {
-	ManifestExists    bool                       `json:"manifest_exists"`
-	ManifestMode      string                     `json:"manifest_mode"`
-	ManifestModules   map[string]manifestModSnap `json:"manifest_modules"`
-	DirModes          map[string]string          `json:"dir_modes"`
-	FileModes         map[string]string          `json:"file_modes"`
-	FileHashes        map[string]string          `json:"file_hashes"`
-	NFTTableExists    bool                       `json:"nft_table_exists"`
-	NFTRuleset        string                     `json:"nft_ruleset"`
-	NFTablesConfClean bool                       `json:"nftables_conf_clean"`
-	DockerUserRules   string                     `json:"docker_user_rules"`
-	FWConfirmed       string                     `json:"fw_confirmed"`
-	FWStateStatus     string                     `json:"fw_state_status"`
-	FWServiceEnabled  bool                       `json:"fw_service_enabled"`
-	FWServiceActive   bool                       `json:"fw_service_active"`
-	WatchdogActive    bool                       `json:"watchdog_active"`
-	ActiveConflicts   []string                   `json:"active_conflicts"`
-	OrphanContainers  []string                   `json:"orphan_containers"`
-	RunningContainers []string                   `json:"running_containers"`
+	ManifestExists     bool                       `json:"manifest_exists"`
+	ManifestMode       string                     `json:"manifest_mode"`
+	ManifestModules    map[string]manifestModSnap `json:"manifest_modules"`
+	DirModes           map[string]string          `json:"dir_modes"`
+	FileModes          map[string]string          `json:"file_modes"`
+	FileHashes         map[string]string          `json:"file_hashes"`
+	NFTTableExists     bool                       `json:"nft_table_exists"`
+	NFTRuleset         string                     `json:"nft_ruleset"`
+	NFTablesConfClean  bool                       `json:"nftables_conf_clean"`
+	DockerUserRules    string                     `json:"docker_user_rules"`
+	FWConfirmed        string                     `json:"fw_confirmed"`
+	FWStateStatus      string                     `json:"fw_state_status"`
+	FWServiceEnabled   bool                       `json:"fw_service_enabled"`
+	FWServiceActive    bool                       `json:"fw_service_active"`
+	WatchdogActive     bool                       `json:"watchdog_active"`
+	ActiveConflicts    []string                   `json:"active_conflicts"`
+	OrphanContainers   []string                   `json:"orphan_containers"`
+	RunningContainers  []string                   `json:"running_containers"`
+	HAProxyPingOK      bool                       `json:"haproxy_ping_ok"`
+	HAProxyConfigOK    bool                       `json:"haproxy_config_ok"`
+	TLSRenewTimerOK    bool                       `json:"tls_renew_timer_ok"`
+	XrayAnonymousVols  []string                   `json:"xray_anonymous_vols"`
+	XrayConfigOK       bool                       `json:"xray_config_ok"`
+	CrowdSecHealthOK   bool                       `json:"crowdsec_health_ok"`
+	CrowdSecVarLogBind bool                       `json:"crowdsec_var_log_bind"`
+	HostCrowdSecActive bool                       `json:"host_crowdsec_active"`
 }
 
 type manifestModSnap struct {
@@ -66,10 +74,12 @@ type inspectSpec struct {
 	OrphanContainers []string `json:"orphan_containers"`
 	FilesToCheck     []string `json:"files_to_check"`
 	DirsToCheck      []string `json:"dirs_to_check"`
+	HAProxyMgmtPort  int      `json:"haproxy_mgmt_port"`
+	CrowdSecLAPIPort int      `json:"crowdsec_lapi_port"`
 }
 
 const remoteReadOnlyAuditScriptTmpl = `python3 - %s <<'PYEOF'
-import base64, hashlib, json, os, stat, subprocess, sys
+import base64, hashlib, json, os, stat, subprocess, sys, urllib.request
 
 spec = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 
@@ -96,6 +106,13 @@ def file_sha256(path):
     except OSError:
         return ""
 
+def http_ok(url):
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
 snap = {
     "manifest_exists": False,
     "manifest_mode": "",
@@ -115,6 +132,14 @@ snap = {
     "active_conflicts": [],
     "orphan_containers": [],
     "running_containers": [],
+    "haproxy_ping_ok": False,
+    "haproxy_config_ok": False,
+    "tls_renew_timer_ok": False,
+    "xray_anonymous_vols": [],
+    "xray_config_ok": False,
+    "crowdsec_health_ok": False,
+    "crowdsec_var_log_bind": False,
+    "host_crowdsec_active": False,
 }
 
 manifest_path = "/opt/wander/state/manifest.json"
@@ -143,6 +168,11 @@ for fp in (spec.get("files_to_check") or []):
     snap["file_hashes"][fp] = file_sha256(fp)
 
 mods = set(spec.get("modules") or [])
+
+if mods & {"monitor", "ingress", "proxy", "security"}:
+    rc, out, _ = run_cmd(["docker", "ps", "--filter", "status=running", "--format", "{{.Names}}"])
+    if rc == 0:
+        snap["running_containers"] = sorted([l.strip() for l in out.splitlines() if l.strip()])
 
 if "base" in mods:
     rc, out, _ = run_cmd(["nft", "-n", "list", "table", "inet", "wander_fw"])
@@ -208,18 +238,56 @@ if "base" in mods:
                 orphans.add(cname)
     snap["orphan_containers"] = sorted(orphans)
 
-if "monitor" in mods:
-    rc, out, _ = run_cmd(["docker", "ps", "--filter", "status=running", "--format", "{{.Names}}"])
-    if rc == 0:
-        snap["running_containers"] = sorted([l.strip() for l in out.splitlines() if l.strip()])
+if "ingress" in mods:
+    mgmt_port = int(spec.get("haproxy_mgmt_port") or 8404)
+    snap["haproxy_ping_ok"] = http_ok(f"http://127.0.0.1:{mgmt_port}/ping")
+    if "vps-haproxy" in snap["running_containers"]:
+        rc, _, _ = run_cmd(["docker", "exec", "vps-haproxy", "haproxy", "-c", "-f", "/usr/local/etc/haproxy/haproxy.cfg"])
+        snap["haproxy_config_ok"] = (rc == 0)
+    rc_e, _, _ = run_cmd(["systemctl", "is-enabled", "--quiet", "wander-tls-renew.timer"])
+    rc_a, _, _ = run_cmd(["systemctl", "is-active", "--quiet", "wander-tls-renew.timer"])
+    snap["tls_renew_timer_ok"] = (rc_e == 0 and rc_a == 0)
+
+if "proxy" in mods:
+    if "vps-xray" in snap["running_containers"]:
+        rc, out, _ = run_cmd(["docker", "inspect", "-f", "{{json .Mounts}}", "vps-xray"])
+        if rc == 0:
+            try:
+                mounts = json.loads(out)
+                snap["xray_anonymous_vols"] = [m.get("Name", m.get("Destination", "")) for m in mounts if m.get("Type") == "volume"]
+            except Exception:
+                pass
+        rc, _, _ = run_cmd(["docker", "exec", "vps-xray", "xray", "run", "-test", "-c", "/etc/xray/config.json"])
+        snap["xray_config_ok"] = (rc == 0)
+
+if "security" in mods:
+    lapi_port = int(spec.get("crowdsec_lapi_port") or 8081)
+    snap["crowdsec_health_ok"] = http_ok(f"http://127.0.0.1:{lapi_port}/health")
+    rc_a, _, _ = run_cmd(["systemctl", "is-active", "--quiet", "crowdsec.service"])
+    rc_e, _, _ = run_cmd(["systemctl", "is-enabled", "--quiet", "crowdsec.service"])
+    snap["host_crowdsec_active"] = (rc_a == 0 or rc_e == 0)
+    if "vps-crowdsec" in snap["running_containers"]:
+        rc, out, _ = run_cmd(["docker", "inspect", "-f", "{{json .Mounts}}", "vps-crowdsec"])
+        if rc == 0:
+            try:
+                mounts = json.loads(out)
+                for m in mounts:
+                    if m.get("Type") == "bind" and m.get("Source") == "/var/log" and m.get("Destination") == "/var/log/host":
+                        snap["crowdsec_var_log_bind"] = True
+            except Exception:
+                pass
 
 print(json.dumps(snap))
 PYEOF`
 
-func buildInspectSpec(node *config.NodeConfig, bundles []*render.ModuleBundle) inspectSpec {
+func buildInspectSpec(node *config.NodeConfig, bundles []*render.ModuleBundle, portContextModules []string) inspectSpec {
 	baseCfg := node.EffectiveBaseConfig()
+	inCfg := node.EffectiveIngressConfig(portContextModules)
+	secCfg := node.EffectiveSecurityConfig()
 	spec := inspectSpec{
-		DirsToCheck: []string{RemoteStateDir},
+		DirsToCheck:      []string{RemoteStateDir},
+		HAProxyMgmtPort:  inCfg.ManagementPort,
+		CrowdSecLAPIPort: secCfg.LAPIPort,
 	}
 	for _, mb := range bundles {
 		spec.Modules = append(spec.Modules, mb.Module)
@@ -236,6 +304,24 @@ func buildInspectSpec(node *config.NodeConfig, bundles []*render.ModuleBundle) i
 				RemoteJournalConf,
 				RemoteLogrotate,
 			)
+		case module.Ingress:
+			spec.DirsToCheck = append(spec.DirsToCheck, RemoteIngressDir)
+			for _, f := range mb.Files {
+				spec.FilesToCheck = append(spec.FilesToCheck, RemoteIngressDir+"/"+f.Name)
+			}
+		case module.Proxy:
+			spec.DirsToCheck = append(spec.DirsToCheck, RemoteProxyDir)
+			for _, f := range mb.Files {
+				spec.FilesToCheck = append(spec.FilesToCheck, RemoteProxyDir+"/"+f.Name)
+			}
+		case module.Security:
+			spec.DirsToCheck = append(spec.DirsToCheck, RemoteSecurityDir)
+			for _, f := range mb.Files {
+				spec.FilesToCheck = append(spec.FilesToCheck, RemoteSecurityDir+"/"+f.Name)
+			}
+			if secCfg.Endlessh != nil && secCfg.Endlessh.Enabled {
+				spec.FilesToCheck = append(spec.FilesToCheck, RemoteEndlesshRot)
+			}
 		case module.Monitor:
 			spec.DirsToCheck = append(spec.DirsToCheck, RemoteMonitorDir)
 			for _, f := range mb.Files {
@@ -246,11 +332,11 @@ func buildInspectSpec(node *config.NodeConfig, bundles []*render.ModuleBundle) i
 	return spec
 }
 
-func fetchHostSnapshot(ctx context.Context, runner Runner, node *config.NodeConfig, bundles []*render.ModuleBundle) (*hostSnapshot, error) {
+func fetchHostSnapshot(ctx context.Context, runner Runner, node *config.NodeConfig, bundles []*render.ModuleBundle, portContextModules []string) (*hostSnapshot, error) {
 	if runner == nil {
 		runner = ExecRunner{}
 	}
-	spec := buildInspectSpec(node, bundles)
+	spec := buildInspectSpec(node, bundles, portContextModules)
 	specBytes, err := json.Marshal(spec)
 	if err != nil {
 		return nil, fmt.Errorf("marshal inspect spec: %w", err)
@@ -278,7 +364,7 @@ func fetchHostSnapshot(ctx context.Context, runner Runner, node *config.NodeConf
 
 // DriftAudit performs a strictly read-only SSH drift audit for the selected modules.
 func DriftAudit(ctx context.Context, runner Runner, node *config.NodeConfig, bundles []*render.ModuleBundle, portContextModules []string) (*NodeDriftReport, error) {
-	snap, err := fetchHostSnapshot(ctx, runner, node, bundles)
+	snap, err := fetchHostSnapshot(ctx, runner, node, bundles, portContextModules)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +393,6 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 		})
 	}
 
-	// Shared manifest checks across every audited module.
 	if !snap.ManifestExists {
 		addDrift("state", RemoteManifest, "exists (0600)", "missing")
 	} else if snap.ManifestMode != "0600" {
@@ -321,6 +406,37 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 	fwEnabled := baseCfg.FirewallEnabled == nil || *baseCfg.FirewallEnabled
 	cleanupOrphans := baseCfg.CleanupOrphans == nil || *baseCfg.CleanupOrphans
 	tcpPorts, udpPorts := node.AggregateFirewallPorts(portContextModules)
+	inCfg := node.EffectiveIngressConfig(portContextModules)
+	secCfg := node.EffectiveSecurityConfig()
+	proxyCfg := node.EffectiveProxyConfig(bundles[0].Node, "", portContextModules)
+
+	checkBundleFiles := func(mod, remoteRoot string, mb *render.ModuleBundle) {
+		if snap.DirModes[remoteRoot] != "0700" {
+			addDrift(mod, remoteRoot+" mode", "0700", dashOrValue(snap.DirModes[remoteRoot]))
+		}
+		for _, f := range mb.Files {
+			remotePath := remoteRoot + "/" + f.Name
+			if snap.FileHashes[remotePath] != mb.FileHashes[f.Name] {
+				addDrift(mod, remotePath, shortHash(mb.FileHashes[f.Name]), shortHash(snap.FileHashes[remotePath]))
+			}
+			if f.Secret && snap.FileModes[remotePath] != "0600" {
+				addDrift(mod, remotePath+" mode", "0600", dashOrValue(snap.FileModes[remotePath]))
+			}
+		}
+	}
+
+	checkContainers := func(mod string, expected []string) {
+		sort.Strings(expected)
+		var missing []string
+		for _, c := range expected {
+			if !slices.Contains(snap.RunningContainers, c) {
+				missing = append(missing, c)
+			}
+		}
+		if len(missing) > 0 {
+			addDrift(mod, "containers", "all running", "not running: "+strings.Join(missing, ", "))
+		}
+	}
 
 	for _, mb := range bundles {
 		if snap.ManifestExists {
@@ -389,19 +505,62 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 				}
 			}
 
+		case module.Ingress:
+			checkBundleFiles(module.Ingress, RemoteIngressDir, mb)
+			expected := []string{"vps-haproxy"}
+			if inCfg.FRPS != nil && (inCfg.FRPS.Enabled == nil || *inCfg.FRPS.Enabled) {
+				expected = append(expected, "vps-frps")
+			}
+			if inCfg.DERP != nil && inCfg.DERP.Enabled {
+				expected = append(expected, "vps-derper")
+			}
+			checkContainers(module.Ingress, expected)
+			if !snap.HAProxyConfigOK {
+				addDrift(module.Ingress, "haproxy -c", "valid", "failed")
+			}
+			if !snap.HAProxyPingOK {
+				addDrift(module.Ingress, "haproxy /ping", "HTTP 200", "unreachable")
+			}
+			if !snap.TLSRenewTimerOK {
+				addDrift(module.Ingress, "wander-tls-renew.timer", "enabled+active", "inactive or disabled")
+			}
+
+		case module.Proxy:
+			checkBundleFiles(module.Proxy, RemoteProxyDir, mb)
+			expected := []string{"vps-xray"}
+			if proxyCfg.Subscription != nil && proxyCfg.Subscription.Enabled {
+				expected = append(expected, "vps-xray-sub")
+			}
+			checkContainers(module.Proxy, expected)
+			if len(snap.XrayAnonymousVols) > 0 {
+				addDrift(module.Proxy, "vps-xray mounts", "whole-dir bind mounts only", "volumes: "+strings.Join(snap.XrayAnonymousVols, ", "))
+			}
+			if !snap.XrayConfigOK {
+				addDrift(module.Proxy, "xray -test", "valid", "failed")
+			}
+
+		case module.Security:
+			checkBundleFiles(module.Security, RemoteSecurityDir, mb)
+			expected := []string{"vps-crowdsec"}
+			if secCfg.Endlessh != nil && secCfg.Endlessh.Enabled {
+				expected = append(expected, "vps-endlessh")
+				if snap.FileHashes[RemoteEndlesshRot] != mb.FileHashes["logrotate-endlessh"] {
+					addDrift(module.Security, RemoteEndlesshRot, shortHash(mb.FileHashes["logrotate-endlessh"]), shortHash(snap.FileHashes[RemoteEndlesshRot]))
+				}
+			}
+			checkContainers(module.Security, expected)
+			if !snap.CrowdSecHealthOK {
+				addDrift(module.Security, "crowdsec LAPI /health", "HTTP 200", "unreachable")
+			}
+			if !snap.CrowdSecVarLogBind {
+				addDrift(module.Security, "crowdsec /var/log bind", "/var/log:/var/log/host", "missing")
+			}
+			if snap.HostCrowdSecActive {
+				addDrift(module.Security, "host crowdsec.service", "disabled+inactive", "active or enabled (split-brain)")
+			}
+
 		case module.Monitor:
-			if snap.DirModes[RemoteMonitorDir] != "0700" {
-				addDrift(module.Monitor, RemoteMonitorDir+" mode", "0700", dashOrValue(snap.DirModes[RemoteMonitorDir]))
-			}
-			for _, f := range mb.Files {
-				remotePath := RemoteMonitorDir + "/" + f.Name
-				if snap.FileHashes[remotePath] != mb.FileHashes[f.Name] {
-					addDrift(module.Monitor, remotePath, shortHash(mb.FileHashes[f.Name]), shortHash(snap.FileHashes[remotePath]))
-				}
-				if f.Secret && snap.FileModes[remotePath] != "0600" {
-					addDrift(module.Monitor, remotePath+" mode", "0600", dashOrValue(snap.FileModes[remotePath]))
-				}
-			}
+			checkBundleFiles(module.Monitor, RemoteMonitorDir, mb)
 			expectedContainers := []string{
 				"wander-mon-vm",
 				"wander-mon-node-exporter",
@@ -409,154 +568,188 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 				"wander-mon-gate",
 				"wander-mon-dashboard",
 			}
-			if node.ReverseProxy == config.ReverseProxyCaddy {
+			if node.EffectiveReverseProxy(portContextModules) == config.ReverseProxyCaddy {
 				expectedContainers = append(expectedContainers, "wander-mon-caddy")
 			}
-			sort.Strings(expectedContainers)
-			var missing []string
-			for _, c := range expectedContainers {
-				if !slices.Contains(snap.RunningContainers, c) {
-					missing = append(missing, c)
-				}
-			}
-			if len(missing) > 0 {
-				addDrift(module.Monitor, "containers", "all running", "not running: "+strings.Join(missing, ", "))
-			}
+			checkContainers(module.Monitor, expectedContainers)
 		}
 	}
 
 	return rep
 }
 
-// VerifyBaseModule runs read-only SSH verification checks for the `base` module
-// and returns structured probe.CheckResult items.
+// VerifyBaseModule runs read-only SSH verification checks for the `base` module.
 func VerifyBaseModule(ctx context.Context, runner Runner, node *config.NodeConfig, baseBundle *render.ModuleBundle, portContextModules []string) ([]probe.CheckResult, error) {
-	snap, err := fetchHostSnapshot(ctx, runner, node, []*render.ModuleBundle{baseBundle})
+	return VerifyHostModules(ctx, runner, node, []*render.ModuleBundle{baseBundle}, portContextModules)
+}
+
+// VerifyHostModules runs a single read-only SSH inspection covering all requested host modules
+// (base, security, proxy, ingress) and returns structured probe.CheckResult items.
+func VerifyHostModules(ctx context.Context, runner Runner, node *config.NodeConfig, bundles []*render.ModuleBundle, portContextModules []string) ([]probe.CheckResult, error) {
+	snap, err := fetchHostSnapshot(ctx, runner, node, bundles, portContextModules)
 	if err != nil {
 		return nil, err
 	}
-	return EvaluateBaseChecks(node, baseBundle, portContextModules, snap), nil
+	return EvaluateHostModuleChecks(node, bundles, portContextModules, snap), nil
 }
 
 // EvaluateBaseChecks converts a hostSnapshot into structured verification checks for the `base` module.
 func EvaluateBaseChecks(node *config.NodeConfig, baseBundle *render.ModuleBundle, portContextModules []string, snap *hostSnapshot) []probe.CheckResult {
-	baseCfg := node.EffectiveBaseConfig()
-	fwEnabled := baseCfg.FirewallEnabled == nil || *baseCfg.FirewallEnabled
-	cleanupOrphans := baseCfg.CleanupOrphans == nil || *baseCfg.CleanupOrphans
-	tcpPorts, udpPorts := node.AggregateFirewallPorts(portContextModules)
+	return EvaluateHostModuleChecks(node, []*render.ModuleBundle{baseBundle}, portContextModules, snap)
+}
 
+// EvaluateHostModuleChecks converts a hostSnapshot into structured verification checks across all selected host modules.
+func EvaluateHostModuleChecks(node *config.NodeConfig, bundles []*render.ModuleBundle, portContextModules []string, snap *hostSnapshot) []probe.CheckResult {
 	var checks []probe.CheckResult
 	add := func(name string, ok bool, detail string) {
 		checks = append(checks, probe.CheckResult{Name: name, OK: ok, Detail: detail})
 	}
 
-	// 1. Firewall nftables + /etc/nftables.conf isolation
-	if fwEnabled {
-		var missingPorts []string
-		if !snap.NFTTableExists {
-			add("base_firewall_nft", false, "table inet wander_fw not loaded")
-		} else {
-			if !nftRulesetContainsPort(snap.NFTRuleset, "tcp", baseCfg.SSHDPort) {
-				missingPorts = append(missingPorts, fmt.Sprintf("tcp/%d(ssh)", baseCfg.SSHDPort))
-			}
-			for _, p := range tcpPorts {
-				if !nftRulesetContainsPort(snap.NFTRuleset, "tcp", p) {
-					missingPorts = append(missingPorts, fmt.Sprintf("tcp/%d", p))
+	inCfg := node.EffectiveIngressConfig(portContextModules)
+	secCfg := node.EffectiveSecurityConfig()
+	proxyCfg := node.EffectiveProxyConfig(bundles[0].Node, "", portContextModules)
+
+	for _, mb := range bundles {
+		switch mb.Module {
+		case module.Base:
+			baseCfg := node.EffectiveBaseConfig()
+			fwEnabled := baseCfg.FirewallEnabled == nil || *baseCfg.FirewallEnabled
+			cleanupOrphans := baseCfg.CleanupOrphans == nil || *baseCfg.CleanupOrphans
+			tcpPorts, udpPorts := node.AggregateFirewallPorts(portContextModules)
+
+			if fwEnabled {
+				var missingPorts []string
+				if !snap.NFTTableExists {
+					add("base_firewall_nft", false, "table inet wander_fw not loaded")
+				} else {
+					if !nftRulesetContainsPort(snap.NFTRuleset, "tcp", baseCfg.SSHDPort) {
+						missingPorts = append(missingPorts, fmt.Sprintf("tcp/%d(ssh)", baseCfg.SSHDPort))
+					}
+					for _, p := range tcpPorts {
+						if !nftRulesetContainsPort(snap.NFTRuleset, "tcp", p) {
+							missingPorts = append(missingPorts, fmt.Sprintf("tcp/%d", p))
+						}
+					}
+					for _, p := range udpPorts {
+						if !nftRulesetContainsPort(snap.NFTRuleset, "udp", p) {
+							missingPorts = append(missingPorts, fmt.Sprintf("udp/%d", p))
+						}
+					}
+					if !snap.NFTablesConfClean {
+						add("base_firewall_nft", false, "/etc/nftables.conf was modified with wander_fw")
+					} else if len(missingPorts) > 0 {
+						add("base_firewall_nft", false, "missing ports in table inet wander_fw: "+strings.Join(missingPorts, ", "))
+					} else {
+						add("base_firewall_nft", true, fmt.Sprintf("table inet wander_fw active (ssh=%d, tcp=%v, udp=%v; /etc/nftables.conf untouched)", baseCfg.SSHDPort, tcpPorts, udpPorts))
+					}
+				}
+				if strings.Contains(snap.DockerUserRules, "wander-fw-drop") {
+					add("base_docker_user", true, "DOCKER-USER wander-fw-drop DROP rule active")
+				} else {
+					add("base_docker_user", false, "DOCKER-USER missing wander-fw-drop DROP rule")
+				}
+				if snap.WatchdogActive {
+					add("base_fw_confirmed", false, "watchdog timer still active; run --confirm-fw to persist")
+				} else if snap.FWConfirmed == mb.FileHashes["wander-fw.nft"] && snap.FWServiceEnabled && snap.FWServiceActive {
+					add("base_fw_confirmed", true, "confirmed & wander-fw.service enabled+active")
+				} else {
+					add("base_fw_confirmed", false, fmt.Sprintf("not persisted (status=%s enabled=%v active=%v)", dashOrValue(snap.FWStateStatus), snap.FWServiceEnabled, snap.FWServiceActive))
 				}
 			}
-			for _, p := range udpPorts {
-				if !nftRulesetContainsPort(snap.NFTRuleset, "udp", p) {
-					missingPorts = append(missingPorts, fmt.Sprintf("udp/%d", p))
+
+			var permErrs []string
+			if snap.DirModes[RemoteStateDir] != "0700" {
+				permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteStateDir, dashOrValue(snap.DirModes[RemoteStateDir])))
+			}
+			if !snap.ManifestExists || snap.ManifestMode != "0600" {
+				permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteManifest, dashOrValue(snap.ManifestMode)))
+			}
+			if fwEnabled {
+				if snap.DirModes[RemoteFWDir] != "0700" {
+					permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteFWDir, dashOrValue(snap.DirModes[RemoteFWDir])))
+				}
+				if snap.FileModes[RemoteFWDir+"/wander-fw.nft"] != "0600" {
+					permErrs = append(permErrs, fmt.Sprintf("wander-fw.nft=%s", dashOrValue(snap.FileModes[RemoteFWDir+"/wander-fw.nft"])))
 				}
 			}
-			if !snap.NFTablesConfClean {
-				add("base_firewall_nft", false, "/etc/nftables.conf was modified with wander_fw")
-			} else if len(missingPorts) > 0 {
-				add("base_firewall_nft", false, "missing ports in table inet wander_fw: "+strings.Join(missingPorts, ", "))
+			if len(permErrs) > 0 {
+				add("base_permissions", false, "permission mismatch: "+strings.Join(permErrs, ", "))
 			} else {
-				add("base_firewall_nft", true, fmt.Sprintf("table inet wander_fw active (ssh=%d, tcp=%v, udp=%v; /etc/nftables.conf untouched)", baseCfg.SSHDPort, tcpPorts, udpPorts))
+				add("base_permissions", true, "0700 state/fw dirs and 0600 manifest/rules verified")
 			}
+
+			jOK := snap.FileHashes[RemoteJournalConf] == mb.FileHashes["journald-limit.conf"]
+			lOK := snap.FileHashes[RemoteLogrotate] == mb.FileHashes["logrotate-wander"]
+			if jOK && lOK {
+				add("base_logging", true, fmt.Sprintf("journald %s + logrotate configured", baseCfg.JournalMaxUse))
+			} else {
+				add("base_logging", false, fmt.Sprintf("journald_ok=%v logrotate_ok=%v", jOK, lOK))
+			}
+
+			if len(snap.ActiveConflicts) == 0 {
+				add("base_conflicts", true, "no active/enabled conflicting host services")
+			} else {
+				add("base_conflicts", false, "conflicting services active/enabled: "+strings.Join(snap.ActiveConflicts, ", "))
+			}
+
+			if !cleanupOrphans || len(snap.OrphanContainers) == 0 {
+				add("base_orphans", true, "no orphan containers detected")
+			} else {
+				add("base_orphans", false, "orphan containers present: "+strings.Join(snap.OrphanContainers, ", "))
+			}
+
+			mSnap, hasMod := snap.ManifestModules[module.Base]
+			if snap.ManifestExists && hasMod && mSnap.Fingerprint == mb.Fingerprint {
+				add("base_manifest", true, "fingerprint "+shortHash(mb.Fingerprint)+" matches")
+			} else {
+				add("base_manifest", false, fmt.Sprintf("expected %s, got %s", shortHash(mb.Fingerprint), shortHash(mSnap.Fingerprint)))
+			}
+
+		case module.Security:
+			csRunning := slices.Contains(snap.RunningContainers, "vps-crowdsec")
+			add("security_crowdsec", csRunning && snap.CrowdSecHealthOK, fmt.Sprintf("running=%v lapi_health=%v (127.0.0.1:%d)", csRunning, snap.CrowdSecHealthOK, secCfg.LAPIPort))
+			add("security_varlog_dir", snap.CrowdSecVarLogBind, "directory bind /var/log:/var/log/host:ro verified")
+			add("security_no_splitbrain", !snap.HostCrowdSecActive, "legacy host crowdsec.service disabled/inactive")
+			if secCfg.Endlessh != nil && secCfg.Endlessh.Enabled {
+				ehRun := slices.Contains(snap.RunningContainers, "vps-endlessh")
+				rotOK := snap.FileHashes[RemoteEndlesshRot] == mb.FileHashes["logrotate-endlessh"]
+				add("security_endlessh", ehRun && rotOK, fmt.Sprintf("running=%v ports=%v logrotate=%v", ehRun, secCfg.Endlessh.Ports, rotOK))
+			}
+			mSnap, hasMod := snap.ManifestModules[module.Security]
+			add("security_manifest", snap.ManifestExists && hasMod && mSnap.Fingerprint == mb.Fingerprint, "fingerprint "+shortHash(mSnap.Fingerprint))
+
+		case module.Proxy:
+			xRun := slices.Contains(snap.RunningContainers, "vps-xray")
+			add("proxy_xray", xRun && snap.XrayConfigOK, fmt.Sprintf("running=%v xray_test=%v", xRun, snap.XrayConfigOK))
+			add("proxy_no_anon_vols", len(snap.XrayAnonymousVols) == 0, "whole-dir bind mounts verified (zero Docker volumes)")
+			if proxyCfg.Subscription != nil && proxyCfg.Subscription.Enabled {
+				subRun := slices.Contains(snap.RunningContainers, "vps-xray-sub")
+				add("proxy_sub", subRun, fmt.Sprintf("vps-xray-sub running=%v", subRun))
+			}
+			mSnap, hasMod := snap.ManifestModules[module.Proxy]
+			add("proxy_manifest", snap.ManifestExists && hasMod && mSnap.Fingerprint == mb.Fingerprint, "fingerprint "+shortHash(mSnap.Fingerprint))
+
+		case module.Ingress:
+			hapRun := slices.Contains(snap.RunningContainers, "vps-haproxy")
+			add("ingress_haproxy", hapRun && snap.HAProxyConfigOK && snap.HAProxyPingOK, fmt.Sprintf("running=%v cfg_valid=%v ping_ok=%v", hapRun, snap.HAProxyConfigOK, snap.HAProxyPingOK))
+			add("ingress_tls_timer", snap.TLSRenewTimerOK, "wander-tls-renew.timer enabled+active")
+			if inCfg.FRPS != nil && (inCfg.FRPS.Enabled == nil || *inCfg.FRPS.Enabled) {
+				frpRun := slices.Contains(snap.RunningContainers, "vps-frps")
+				add("ingress_frps", frpRun, fmt.Sprintf("vps-frps running=%v (bind_port=%d loopback=%v)", frpRun, inCfg.FRPS.BindPort, inCfg.FRPS.BindLoopback != nil && *inCfg.FRPS.BindLoopback))
+			}
+			if inCfg.DERP != nil && inCfg.DERP.Enabled {
+				dRun := slices.Contains(snap.RunningContainers, "vps-derper")
+				add("ingress_derper", dRun, fmt.Sprintf("vps-derper running=%v (%s)", dRun, inCfg.DERP.Hostname))
+			}
+			mSnap, hasMod := snap.ManifestModules[module.Ingress]
+			add("ingress_manifest", snap.ManifestExists && hasMod && mSnap.Fingerprint == mb.Fingerprint, "fingerprint "+shortHash(mSnap.Fingerprint))
 		}
-
-		// 2. DOCKER-USER catch-all DROP
-		if strings.Contains(snap.DockerUserRules, "wander-fw-drop") {
-			add("base_docker_user", true, "DOCKER-USER wander-fw-drop DROP rule active")
-		} else {
-			add("base_docker_user", false, "DOCKER-USER missing wander-fw-drop DROP rule")
-		}
-
-		// 3. Firewall confirmed & persistent service
-		if snap.WatchdogActive {
-			add("base_fw_confirmed", false, "watchdog timer still active; run --confirm-fw to persist")
-		} else if snap.FWConfirmed == baseBundle.FileHashes["wander-fw.nft"] && snap.FWServiceEnabled && snap.FWServiceActive {
-			add("base_fw_confirmed", true, "confirmed & wander-fw.service enabled+active")
-		} else {
-			add("base_fw_confirmed", false, fmt.Sprintf("not persisted (status=%s enabled=%v active=%v)", dashOrValue(snap.FWStateStatus), snap.FWServiceEnabled, snap.FWServiceActive))
-		}
-	}
-
-	// 4. Strict directory & file permissions
-	var permErrs []string
-	if snap.DirModes[RemoteStateDir] != "0700" {
-		permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteStateDir, dashOrValue(snap.DirModes[RemoteStateDir])))
-	}
-	if !snap.ManifestExists || snap.ManifestMode != "0600" {
-		permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteManifest, dashOrValue(snap.ManifestMode)))
-	}
-	if fwEnabled {
-		if snap.DirModes[RemoteFWDir] != "0700" {
-			permErrs = append(permErrs, fmt.Sprintf("%s=%s", RemoteFWDir, dashOrValue(snap.DirModes[RemoteFWDir])))
-		}
-		if snap.FileModes[RemoteFWDir+"/wander-fw.nft"] != "0600" {
-			permErrs = append(permErrs, fmt.Sprintf("wander-fw.nft=%s", dashOrValue(snap.FileModes[RemoteFWDir+"/wander-fw.nft"])))
-		}
-	}
-	if len(permErrs) > 0 {
-		add("base_permissions", false, "permission mismatch: "+strings.Join(permErrs, ", "))
-	} else {
-		add("base_permissions", true, "0700 state/fw dirs and 0600 manifest/rules verified")
-	}
-
-	// 5. Host log limits (journald + logrotate)
-	jOK := snap.FileHashes[RemoteJournalConf] == baseBundle.FileHashes["journald-limit.conf"]
-	lOK := snap.FileHashes[RemoteLogrotate] == baseBundle.FileHashes["logrotate-wander"]
-	if jOK && lOK {
-		add("base_logging", true, fmt.Sprintf("journald %s + logrotate configured", baseCfg.JournalMaxUse))
-	} else {
-		add("base_logging", false, fmt.Sprintf("journald_ok=%v logrotate_ok=%v", jOK, lOK))
-	}
-
-	// 6. Conflicting legacy host services
-	if len(snap.ActiveConflicts) == 0 {
-		add("base_conflicts", true, "no active/enabled conflicting host services")
-	} else {
-		add("base_conflicts", false, "conflicting services active/enabled: "+strings.Join(snap.ActiveConflicts, ", "))
-	}
-
-	// 7. Orphan containers
-	if !cleanupOrphans || len(snap.OrphanContainers) == 0 {
-		add("base_orphans", true, "no orphan containers detected")
-	} else {
-		add("base_orphans", false, "orphan containers present: "+strings.Join(snap.OrphanContainers, ", "))
-	}
-
-	// 8. State manifest fingerprint
-	mSnap, hasMod := snap.ManifestModules[module.Base]
-	if snap.ManifestExists && hasMod && mSnap.Fingerprint == baseBundle.Fingerprint {
-		add("base_manifest", true, "fingerprint "+shortHash(baseBundle.Fingerprint)+" matches")
-	} else {
-		actual := "missing"
-		if hasMod && mSnap.Fingerprint != "" {
-			actual = shortHash(mSnap.Fingerprint)
-		}
-		add("base_manifest", false, fmt.Sprintf("expected %s, got %s", shortHash(baseBundle.Fingerprint), actual))
 	}
 
 	return checks
 }
 
 // nftRulesetContainsPort checks whether `nft list table inet wander_fw` output allows proto/port.
-// Handles both single-port (`tcp dport 22 accept`) and set (`tcp dport { 80, 443 } accept`) forms.
 func nftRulesetContainsPort(ruleset, proto string, port int) bool {
 	target := strconv.Itoa(port)
 	prefix := proto + " dport "
@@ -589,7 +782,6 @@ func nftRulesetContainsPort(ruleset, proto string, port int) bool {
 }
 
 func matchesServiceName(tok string, port int) bool {
-	// nft without -n may print well-known service names or numeric ports depending on version/flags.
 	switch port {
 	case 22:
 		return tok == "ssh"

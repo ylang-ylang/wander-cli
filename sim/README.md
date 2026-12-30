@@ -22,13 +22,15 @@ No production servers, personal domains, or real credentials are ever used.
 ./sim/e2e.sh
 ```
 
-What `sim/e2e.sh` proves end-to-end:
-1. **Solo `monitor` independence**: deploys `modules = ["monitor"]` with zero `base` dependency (no `table inet wander_fw` created), passes `wander vps verify` and `wander vps drift` (zero drift).
+What `sim/e2e.sh` proves end-to-end across all 5 independent modules:
+1. **Solo `monitor` independence**: deploys `modules = ["monitor"]` with zero `base` dependency (no `table inet wander_fw` created), passes `wander vps verify` and zero `drift`.
 2. **Wrong `ssh_port` / `sshd_port` fail-fast**: `base` preflight refuses to modify `nftables` or `iptables` when the configured SSH port does not match an active `sshd` listener.
-3. **Solo `base` independence + 180s Watchdog + `--confirm-fw` persistence**: opens only `sshd_port` (no 80/443 when `monitor` is off), arms `wander-fw-watchdog.timer`, cancels watchdog and enables `wander-fw.service` upon `--confirm-fw`, passes `verify` and zero `drift`.
+3. **Solo `base` independence + 180s Watchdog + `--confirm-fw` persistence**: opens only `sshd_port`, arms `wander-fw-watchdog.timer`, cancels watchdog and enables `wander-fw.service` upon `--confirm-fw`, passes `verify` and zero `drift`.
 4. **Dirty state auto-cleanup**: disables/stops planted active `crowdsec.service` and removes planted orphan containers cleanly.
-5. **Mid-deploy SSH SIGKILL disconnect drill**: kills the local `ssh` process mid-deploy and proves the remote `systemd-run` unit in `system.slice` finishes undisturbed with `exit_code = 0`.
-6. **Combined `base + monitor`**: converges both modules cleanly, passes full `wander vps verify` (host + HTTP), reports zero `drift`, leaves `/etc/nftables.conf` untouched, and tears down with `docker compose down -v` leaving zero residue.
+5. **Solo `proxy` independence**: deploys `vps-xray` directly on `:443` without `ingress`, auto-mints `0600` X25519 keys, enforces zero anonymous Docker volumes, passes `verify` and zero `drift`.
+6. **Solo `security` independence**: disables re-planted host `crowdsec.service`, brings up `vps-crowdsec` (`127.0.0.1:8081` LAPI, `/var/log:/var/log/host:ro` dir bind, 30s `wget` healthcheck) and `vps-endlessh` (auto-avoiding host `sshd_port=22` + `logrotate`), passes `verify` and zero `drift`.
+7. **Mid-deploy SSH SIGKILL disconnect drill**: kills the local `ssh` process mid-deploy of the full 5-module stack and proves the remote `systemd-run` unit in `system.slice` finishes undisturbed with `exit_code = 0`.
+8. **Full 5-module (`base + ingress + proxy + security + monitor`) convergence + in-place TLS renewal**: verifies auto-aggregated firewall ports (TCP `80, 443, 2222` + SSH `22`; FRPS `7000` kept loopback with `proxy`), live HAProxy `:443` SNI routing (monitor `/register=404`, static HTML site, UA-aware Clash/VLESS subscription), `wander vps tls renew --force` preserving `.pem` inode and reloading HAProxy zero-downtime via `USR2`, full `wander vps verify` all-green, zero `drift`, `/etc/nftables.conf` untouched, and `docker compose down -v` zero residue.
 
 ## Optional Multi-Node Federation Profile
 
