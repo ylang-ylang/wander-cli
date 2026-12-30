@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Managed by wander CLI (module: base) for {{.NodeName}}
+set -euo pipefail
+
+WANDER_BASE_DIR="${WANDER_BASE_DIR:-/opt/wander/base}"
+WANDER_CONFIRM_FW="${WANDER_CONFIRM_FW:-0}"
+{{- if .FirewallEnabled}}
+
+# 1. Pre-flight check: verify sshd is actually listening on the configured sshd port
+# BEFORE touching nftables or iptables. Fail fast to prevent SSH lockout.
+EXPECTED_SSHD_PORT="{{.SSHDPort}}"
+echo "[base] preflight: verifying sshd listens on TCP port ${EXPECTED_SSHD_PORT}..."
+LISTEN_LINE="$(ss -tlnH "sport = :${EXPECTED_SSHD_PORT}" 2>/dev/null || true)"
+SSHD_CFG_PORTS="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2}' | tr '\n' ' ' | xargs || true)"
+SSHD_PROC_MATCH="$(ss -tlnpH "sport = :${EXPECTED_SSHD_PORT}" 2>/dev/null | grep -E 'sshd|systemd' || true)"
+CFG_MATCH="0"
+for p in $SSHD_CFG_PORTS; do
+  if [ "$p" = "$EXPECTED_SSHD_PORT" ]; then
+    CFG_MATCH="1"
+    break
+  fi
+done
+if [ -z "$LISTEN_LINE" ] || { [ -n "$SSHD_CFG_PORTS" ] && [ "$CFG_MATCH" != "1" ] && [ -z "$SSHD_PROC_MATCH" ]; }; then
+  ACTUAL_PORTS="$(ss -tlnpH 2>/dev/null | grep -E 'sshd' | awk '{print $4}' | tr '\n' ' ' | xargs || true)"
+  echo "FAIL-FAST: configured sshd port ${EXPECTED_SSHD_PORT} is NOT listening on host (sshd -T ports: [${SSHD_CFG_PORTS:-unknown}], active sshd sockets: [${ACTUAL_PORTS:-none}]). Refusing to modify firewall." >&2
+  exit 42
+fi
+echo "[base] preflight OK: sshd listening on TCP port ${EXPECTED_SSHD_PORT}"
+{{- end}}
+
+# 2. Disable conflicting legacy host services (e.g., host crowdsec.service)
+{{- range .ConflictServices}}
+if systemctl is-active --quiet "{{.}}" 2>/dev/null || systemctl is-enabled --quiet "{{.}}" 2>/dev/null; then
+  echo "[base] disabling conflicting host service: {{.}}"
+  systemctl disable --now "{{.}}" || true
+fi
+{{- end}}
+
+# 3. Clean up orphan / legacy Docker containers
+{{- if .CleanupOrphans}}
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+{{- range .OrphanContainers}}
+  if docker ps -a --format '{{"{{.Names}}"}}' | grep -Fxq "{{.}}"; then
+    echo "[base] removing configured orphan container: {{.}}"
+    docker rm -f "{{.}}" >/dev/null || true
+  fi
+{{- end}}
+  for cid in $(docker ps -aq --filter "label=wander.orphan=true" 2>/dev/null || true); do
+    echo "[base] removing labeled orphan container: ${cid}"
+    docker rm -f "${cid}" >/dev/null || true
+  done
+  for cname in $(docker ps -a --format '{{"{{.Names}}"}}' 2>/dev/null | grep -E '^(wander-orphan-|wander-legacy-)' || true); do
+    echo "[base] removing legacy/orphan container: ${cname}"
+    docker rm -f "${cname}" >/dev/null || true
+  done
+  for cid in $(docker ps -aq --filter status=exited --filter status=dead --filter status=created 2>/dev/null || true); do
+    echo "[base] removing stopped/exited orphan container: ${cid}"
+    docker rm -f "${cid}" >/dev/null || true
+  done
+fi
+{{- end}}
+
+# 4. Host log governance (journald 100M cap + logrotate)
+mkdir -p /etc/systemd/journald.conf.d /etc/logrotate.d /opt/wander/state /opt/wander/state/logs
+chmod 0700 /opt/wander /opt/wander/state /opt/wander/state/logs
+install -m 0644 "${WANDER_BASE_DIR}/journald-limit.conf" /etc/systemd/journald.conf.d/wander-limit.conf
+install -m 0644 "${WANDER_BASE_DIR}/logrotate-wander" /etc/logrotate.d/wander
+if systemctl is-active --quiet systemd-journald 2>/dev/null; then
+  systemctl restart systemd-journald || true
+  journalctl --vacuum-size="{{.JournalMaxUse}}" >/dev/null 2>&1 || true
+fi
+{{- if .FirewallEnabled}}
+
+# 5. Independent host firewall (table inet wander_fw + DOCKER-USER DROP)
+# Never modifies /etc/nftables.conf.
+mkdir -p /etc/wander-fw
+chmod 0700 /etc/wander-fw
+install -m 0600 "${WANDER_BASE_DIR}/wander-fw.nft" /etc/wander-fw/wander-fw.nft
+install -m 0700 "${WANDER_BASE_DIR}/apply-fw.sh" /etc/wander-fw/apply-fw.sh
+install -m 0700 "${WANDER_BASE_DIR}/rollback-fw.sh" /etc/wander-fw/rollback-fw.sh
+RULES_SHA="$(sha256sum /etc/wander-fw/wander-fw.nft | awk '{print $1}')"
+
+if [ "${WANDER_CONFIRM_FW}" = "1" ]; then
+  echo "[base] confirming firewall: cancelling watchdog and persisting wander-fw.service"
+  systemctl stop wander-fw-watchdog.timer wander-fw-watchdog.service 2>/dev/null || true
+  systemctl reset-failed wander-fw-watchdog.timer wander-fw-watchdog.service 2>/dev/null || true
+  /etc/wander-fw/apply-fw.sh
+  install -m 0644 "${WANDER_BASE_DIR}/wander-fw.service" /etc/systemd/system/wander-fw.service
+  systemctl daemon-reload
+  systemctl enable --now wander-fw.service
+  printf '%s\n' "${RULES_SHA}" > /etc/wander-fw/confirmed
+  chmod 0600 /etc/wander-fw/confirmed
+  cat >/etc/wander-fw/state.json <<EOF
+{"status":"confirmed","rules_sha256":"${RULES_SHA}","confirmed_at":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+EOF
+  chmod 0600 /etc/wander-fw/state.json
+  echo "WANDER_FW_STATUS=confirmed"
+elif [ -f /etc/wander-fw/confirmed ] && [ "$(cat /etc/wander-fw/confirmed 2>/dev/null || true)" = "${RULES_SHA}" ] && systemctl is-enabled --quiet wander-fw.service 2>/dev/null; then
+  echo "[base] firewall already confirmed with matching rules; ensuring live rules applied"
+  /etc/wander-fw/apply-fw.sh
+  echo "WANDER_FW_STATUS=confirmed"
+else
+  echo "[base] applying firewall in watchdog mode (auto-rollback in {{.WatchdogSeconds}}s unless --confirm-fw is run)"
+  systemctl stop wander-fw-watchdog.timer wander-fw-watchdog.service 2>/dev/null || true
+  systemctl reset-failed wander-fw-watchdog.timer wander-fw-watchdog.service 2>/dev/null || true
+  rm -f /etc/wander-fw/confirmed
+  /etc/wander-fw/apply-fw.sh
+  systemd-run --unit=wander-fw-watchdog --on-active="{{.WatchdogSeconds}}s" --timer-property=AccuracySec=1s /etc/wander-fw/rollback-fw.sh
+  cat >/etc/wander-fw/state.json <<EOF
+{"status":"pending_confirm","watchdog_seconds":{{.WatchdogSeconds}},"watchdog_unit":"wander-fw-watchdog.timer","rules_sha256":"${RULES_SHA}","armed_at":"$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
+EOF
+  chmod 0600 /etc/wander-fw/state.json
+  echo "WANDER_FW_STATUS=pending_confirm"
+fi
+{{- else}}
+echo "[base] firewall_enabled=false; skipping host firewall changes"
+echo "WANDER_FW_STATUS=disabled"
+{{- end}}
+echo "[base] apply complete"

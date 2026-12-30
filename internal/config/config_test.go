@@ -171,3 +171,89 @@ func TestValidationRejectsBadInputs(t *testing.T) {
 		t.Fatal("expected unsupported reverse_proxy to fail validation")
 	}
 }
+
+func TestIndependentModulesConfigAndPortAggregation(t *testing.T) {
+	tmp := t.TempDir()
+	paths, _ := ResolvePaths(tmp)
+	cfg, err := Init(paths, "example.com", "", "", false)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// 1. Solo base node: does not require domain, only opens sshd_port (no 80/443).
+	soloBase := &NodeConfig{
+		Type:    NodeTypeVPS,
+		Host:    "203.0.113.11",
+		SSHPort: 2221,
+		Modules: []string{"base"},
+		Base: &BaseModuleConfig{
+			SSHDPort:        22,
+			WatchdogSeconds: 180,
+			JournalMaxUse:   "100M",
+		},
+	}
+	if err := soloBase.ApplyDefaults("b1", ""); err != nil {
+		t.Fatalf("ApplyDefaults soloBase: %v", err)
+	}
+	if err := soloBase.Validate("b1"); err != nil {
+		t.Fatalf("Validate soloBase: %v", err)
+	}
+	tcp, udp := soloBase.AggregateFirewallPorts([]string{"base"})
+	if len(tcp) != 0 || len(udp) != 0 {
+		t.Fatalf("solo base should not open extra ports, got tcp=%v udp=%v", tcp, udp)
+	}
+
+	// 2. Combined base + monitor (caddy): base auto-aggregates 80 and 443.
+	combo := &NodeConfig{
+		Type:         NodeTypeVPS,
+		Host:         "203.0.113.12",
+		ReverseProxy: ReverseProxyCaddy,
+		Modules:      []string{"monitor", "base"},
+		Base: &BaseModuleConfig{
+			AllowedTCPPorts: []int{8443},
+			AllowedUDPPorts: []int{443},
+		},
+	}
+	if err := combo.ApplyDefaults("c1", cfg.BaseDomain); err != nil {
+		t.Fatalf("ApplyDefaults combo: %v", err)
+	}
+	if err := combo.Validate("c1"); err != nil {
+		t.Fatalf("Validate combo: %v", err)
+	}
+	tcp, udp = combo.AggregateFirewallPorts(combo.Modules)
+	if len(tcp) != 3 || tcp[0] != 80 || tcp[1] != 443 || tcp[2] != 8443 {
+		t.Fatalf("combo caddy tcp ports = %v, want [80 443 8443]", tcp)
+	}
+	if len(udp) != 1 || udp[0] != 443 {
+		t.Fatalf("combo caddy udp ports = %v, want [443]", udp)
+	}
+
+	// 3. Combined base + monitor (reverse_proxy=none): monitor declares zero public ports.
+	comboNone := *combo
+	comboNone.ReverseProxy = ReverseProxyNone
+	comboNone.Base = nil
+	tcp, udp = comboNone.AggregateFirewallPorts([]string{"base", "monitor"})
+	if len(tcp) != 0 || len(udp) != 0 {
+		t.Fatalf("combo reverse_proxy=none should open zero extra ports, got tcp=%v udp=%v", tcp, udp)
+	}
+
+	// 4. TOML round-trip preserves modules and [nodes.<name>.base].
+	cfg.Nodes["b1"] = soloBase
+	cfg.Nodes["c1"] = combo
+	if err := cfg.Save(paths.ConfigFile); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(reloaded.Nodes["b1"].Modules) != 1 || reloaded.Nodes["b1"].Modules[0] != "base" {
+		t.Fatalf("reloaded b1 modules = %v, want [base]", reloaded.Nodes["b1"].Modules)
+	}
+	if reloaded.Nodes["b1"].EffectiveBaseConfig().SSHDPort != 22 {
+		t.Fatalf("reloaded b1 sshd_port = %d, want 22", reloaded.Nodes["b1"].EffectiveBaseConfig().SSHDPort)
+	}
+	if len(reloaded.Nodes["c1"].Modules) != 2 || reloaded.Nodes["c1"].Modules[0] != "base" || reloaded.Nodes["c1"].Modules[1] != "monitor" {
+		t.Fatalf("reloaded c1 modules = %v, want [base monitor]", reloaded.Nodes["c1"].Modules)
+	}
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Managed by wander CLI (module: base) for {{.NodeName}}
+set -euo pipefail
+
+nft -f /etc/wander-fw/wander-fw.nft
+
+apply_docker_user() {
+  local ipt="$1"
+  if ! command -v "$ipt" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! "$ipt" -nL DOCKER-USER >/dev/null 2>&1; then
+    "$ipt" -N DOCKER-USER 2>/dev/null || return 0
+  fi
+  "$ipt" -F DOCKER-USER
+  "$ipt" -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+  "$ipt" -A DOCKER-USER -i lo -j RETURN
+  "$ipt" -A DOCKER-USER -i docker0 -j RETURN
+  "$ipt" -A DOCKER-USER -i br-+ -j RETURN
+{{- range .AllowedTCPPorts}}
+  "$ipt" -A DOCKER-USER -p tcp --dport {{.}} -j RETURN
+{{- end}}
+{{- range .AllowedUDPPorts}}
+  "$ipt" -A DOCKER-USER -p udp --dport {{.}} -j RETURN
+{{- end}}
+  "$ipt" -A DOCKER-USER -m comment --comment "wander-fw-drop" -j DROP
+}
+
+apply_docker_user iptables
+apply_docker_user ip6tables || true

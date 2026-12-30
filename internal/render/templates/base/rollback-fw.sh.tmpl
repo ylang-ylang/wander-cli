@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Managed by wander CLI (module: base) for {{.NodeName}}
+set -euo pipefail
+
+nft delete table inet wander_fw 2>/dev/null || true
+
+reset_docker_user() {
+  local ipt="$1"
+  if command -v "$ipt" >/dev/null 2>&1 && "$ipt" -nL DOCKER-USER >/dev/null 2>&1; then
+    "$ipt" -F DOCKER-USER || true
+    "$ipt" -A DOCKER-USER -j RETURN || true
+  fi
+}
+
+reset_docker_user iptables
+reset_docker_user ip6tables || true
+
+mkdir -p /etc/wander-fw
+chmod 0700 /etc/wander-fw
+rm -f /etc/wander-fw/confirmed
+cat >/etc/wander-fw/state.json <<'EOF'
+{"status":"rolled_back","reason":"watchdog_timeout"}
+EOF
+chmod 0600 /etc/wander-fw/state.json

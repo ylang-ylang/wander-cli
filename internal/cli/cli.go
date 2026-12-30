@@ -15,6 +15,7 @@ import (
 	"github.com/ylang-ylang/wander-cli/internal/cloudflare"
 	"github.com/ylang-ylang/wander-cli/internal/config"
 	"github.com/ylang-ylang/wander-cli/internal/deploy"
+	"github.com/ylang-ylang/wander-cli/internal/module"
 	"github.com/ylang-ylang/wander-cli/internal/probe"
 	"github.com/ylang-ylang/wander-cli/internal/render"
 	"github.com/ylang-ylang/wander-cli/internal/version"
@@ -189,9 +190,12 @@ Commands:
   init                       Initialize wander.toml and 0700 secrets/ directory
   node add|list|rm           Manage declarative nodes and 0600 per-node secrets
   dns sync                   Sync Cloudflare A/AAAA records (proxied=false)
-  vps mon render <node|all>  Render complete self-contained remote monitoring bundle
-  vps mon up <node|all>      Sync DNS, stream bundle over SSH, and run docker compose up -d
-  vps verify <node|all>      Verify DNS, /register 404, login gate, VM API, and dashboard peers
+  vps render <node|all>      Render selected independent modules (--modules base,monitor)
+  vps up <node|all>          Deploy selected modules via detached systemd-run (or --foreground)
+  vps drift <node|all>       Read-only SSH drift audit for selected modules
+  vps verify <node|all>      Verify selected modules (base host checks and/or monitor HTTP/DNS)
+  vps mon render <node|all>  Shortcut: render standalone monitor bundle (v0.1.0 compatible)
+  vps mon up <node|all>      Shortcut: deploy standalone monitor bundle (v0.1.0 compatible)
   vps creds <node>           Read bootstrapped initial admin password over SSH
   status                     Concurrently query all VPS nodes (quota, reset, CPU, RAM)
 
@@ -318,6 +322,7 @@ func (a *App) cmdNodeAdd(globalCfg string, args []string) error {
 	reverseProxy := fs.String("reverse-proxy", config.DefaultReverseProxy, "reverse proxy mode: caddy or none")
 	dashboardImage := fs.String("dashboard-image", config.DefaultDashboardImage, "dashboard container image")
 	peersFlag := fs.String("peers", "auto", "peer federation: \"auto\", \"none\", or comma-separated node names")
+	modulesFlag := fs.String("modules", "", "optional comma-separated independent modules (e.g. base,monitor)")
 	asJSON := fs.Bool("json", false, "output JSON (without secret values)")
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "Usage: wander node add --name <id> --type vps --host <ssh-host> [flags]\n")
@@ -362,6 +367,15 @@ func (a *App) cmdNodeAdd(globalCfg string, args []string) error {
 		peerSpec = config.PeerSpec{Auto: false, Nodes: list}
 	}
 
+	var declaredModules []string
+	if strings.TrimSpace(*modulesFlag) != "" {
+		parsedMods, err := module.SortAndValidate(strings.Split(*modulesFlag, ","))
+		if err != nil {
+			return err
+		}
+		declaredModules = parsedMods
+	}
+
 	node := &config.NodeConfig{
 		Type:           strings.ToLower(strings.TrimSpace(*nodeType)),
 		Host:           strings.TrimSpace(*host),
@@ -377,6 +391,7 @@ func (a *App) cmdNodeAdd(globalCfg string, args []string) error {
 		ReverseProxy:   strings.ToLower(strings.TrimSpace(*reverseProxy)),
 		DashboardImage: strings.TrimSpace(*dashboardImage),
 		Peers:          peerSpec,
+		Modules:        declaredModules,
 	}
 	if err := node.ApplyDefaults(nodeName, cfg.BaseDomain); err != nil {
 		return err
@@ -650,10 +665,17 @@ func (a *App) cmdVPS(ctx context.Context, globalCfg string, args []string) error
 		fmt.Fprintf(a.Stderr, `Usage: wander vps <subcommand> [flags]
 
 Subcommands:
-  mon render <node|all> --out <dir>   Render complete remote monitoring bundle
-  mon up <node|all>                   Sync DNS, deploy over SSH, and run docker compose up -d
-  verify <node|all>                   Run DNS, security, VM, and peer dashboard checks
-  creds <node>                        Read bootstrapped initial admin password over SSH
+  render <node|all> [--modules base,monitor] --out <dir>
+                                     Render independent module bundles
+  up <node|all> [--modules base,monitor] [--dry-run] [--foreground] [--skip-dns] [--confirm-fw]
+                                     Deploy independent modules via detached systemd-run
+  drift <node|all> [--modules base,monitor] [--json]
+                                     Read-only SSH drift audit for selected modules
+  verify <node|all> [--modules base,monitor] [--scheme https|http] [--skip-dns] [--json]
+                                     Verify selected modules (base host baseline and/or monitor HTTP/DNS)
+  mon render <node|all> --out <dir>  Shortcut: render standalone monitor bundle (v0.1.0 compatible)
+  mon up <node|all>                  Shortcut: deploy standalone monitor bundle (v0.1.0 compatible)
+  creds <node>                       Read bootstrapped initial admin password over SSH
 `)
 		if len(args) == 0 {
 			return &exitCodeError{code: 2}
@@ -661,6 +683,12 @@ Subcommands:
 		return nil
 	}
 	switch args[0] {
+	case "render":
+		return a.cmdVPSRender(globalCfg, args[1:])
+	case "up":
+		return a.cmdVPSUp(ctx, globalCfg, args[1:])
+	case "drift":
+		return a.cmdVPSDrift(ctx, globalCfg, args[1:])
 	case "mon":
 		return a.cmdVPSMon(ctx, globalCfg, args[1:])
 	case "verify":
@@ -668,8 +696,320 @@ Subcommands:
 	case "creds":
 		return a.cmdVPSCreds(ctx, globalCfg, args[1:])
 	default:
-		return fmt.Errorf("unknown vps subcommand %q (expected mon, verify, or creds)", args[0])
+		return fmt.Errorf("unknown vps subcommand %q (expected render, up, drift, verify, mon, or creds)", args[0])
 	}
+}
+
+func resolvePortContext(node *config.NodeConfig, selected []string) []string {
+	if len(node.Modules) == 0 {
+		return selected
+	}
+	combined := append(append([]string(nil), node.Modules...), selected...)
+	ordered, err := module.SortAndValidate(combined)
+	if err != nil {
+		return selected
+	}
+	return ordered
+}
+
+func (a *App) cmdVPSRender(globalCfg string, args []string) error {
+	fs := flag.NewFlagSet("vps render", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	cfgFlag := fs.String("config", globalCfg, "config path override")
+	modulesFlag := fs.String("modules", "", "comma-separated independent modules (e.g. base,monitor)")
+	outDir := fs.String("out", "", "output directory for rendered module bundles")
+	asJSON := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: wander vps render <node|all> [--modules base,monitor] --out <dir> [--json]\n")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(*outDir) == "" {
+		return errors.New("usage: wander vps render <node|all> [--modules base,monitor] --out <dir>")
+	}
+	target := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+
+	paths, err := config.ResolvePaths(*cfgFlag)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		return err
+	}
+	nodes, err := cfg.ResolveVPSNodes(target)
+	if err != nil {
+		return err
+	}
+
+	type renderedModule struct {
+		Module      string   `json:"module"`
+		OutDir      string   `json:"out_dir"`
+		Fingerprint string   `json:"fingerprint"`
+		Files       []string `json:"files"`
+	}
+	type renderedNode struct {
+		Node    string           `json:"node"`
+		Domain  string           `json:"domain,omitempty"`
+		Modules []renderedModule `json:"modules"`
+	}
+
+	outRoot, err := filepath.Abs(*outDir)
+	if err != nil {
+		return err
+	}
+
+	var rendered []renderedNode
+	for _, name := range nodes {
+		node := cfg.Nodes[name]
+		selected, err := module.ResolveSelection(node.Modules, *modulesFlag, []string{module.Monitor})
+		if err != nil {
+			return fmt.Errorf("node %q: %w", name, err)
+		}
+		portCtx := resolvePortContext(node, selected)
+		bundles, err := render.RenderModules(cfg, paths.ConfigDir, name, selected, portCtx)
+		if err != nil {
+			return err
+		}
+		nodeRoot := outRoot
+		if target == "all" {
+			nodeRoot = filepath.Join(outRoot, name)
+		}
+		rn := renderedNode{
+			Node:   name,
+			Domain: node.Domain,
+		}
+		for _, mb := range bundles {
+			dest := filepath.Join(nodeRoot, mb.Module)
+			written, err := render.WriteModuleBundle(mb, dest)
+			if err != nil {
+				return err
+			}
+			rn.Modules = append(rn.Modules, renderedModule{
+				Module:      mb.Module,
+				OutDir:      dest,
+				Fingerprint: mb.Fingerprint,
+				Files:       written,
+			})
+		}
+		rendered = append(rendered, rn)
+	}
+
+	if *asJSON {
+		return a.writeJSON(rendered)
+	}
+	for _, item := range rendered {
+		fmt.Fprintf(a.Stdout, "Rendered %s:\n", item.Node)
+		for _, m := range item.Modules {
+			fmt.Fprintf(a.Stdout, "  [%s] %s (fingerprint %s)\n", m.Module, m.OutDir, m.Fingerprint[:12])
+			for _, f := range m.Files {
+				fmt.Fprintf(a.Stdout, "    - %s\n", filepath.Base(f))
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdVPSUp(ctx context.Context, globalCfg string, args []string) error {
+	fs := flag.NewFlagSet("vps up", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	cfgFlag := fs.String("config", globalCfg, "config path override")
+	modulesFlag := fs.String("modules", "", "comma-separated independent modules (e.g. base,monitor)")
+	dryRun := fs.Bool("dry-run", false, "preview DNS + modular SSH deploy actions without applying")
+	foreground := fs.Bool("foreground", false, "run remote apply directly in SSH session instead of detached systemd-run")
+	skipDNS := fs.Bool("skip-dns", false, "skip Cloudflare DNS sync before deploy")
+	confirmFW := fs.Bool("confirm-fw", false, "confirm firewall rules, cancel watchdog timer, and persist wander-fw.service")
+	asJSON := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: wander vps up <node|all> [--modules base,monitor] [--dry-run] [--foreground] [--skip-dns] [--confirm-fw] [--json]\n")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: wander vps up <node|all> [--modules base,monitor] [--dry-run] [--foreground] [--skip-dns] [--confirm-fw]")
+	}
+	target := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+
+	paths, err := config.ResolvePaths(*cfgFlag)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		return err
+	}
+	nodes, err := cfg.ResolveVPSNodes(target)
+	if err != nil {
+		return err
+	}
+
+	// Resolve per-node module selections up front (fail fast before touching DNS or SSH).
+	nodeSelections := make(map[string][]string, len(nodes))
+	var dnsNodes []string
+	for _, name := range nodes {
+		selected, err := module.ResolveSelection(cfg.Nodes[name].Modules, *modulesFlag, []string{module.Monitor})
+		if err != nil {
+			return fmt.Errorf("node %q: %w", name, err)
+		}
+		nodeSelections[name] = selected
+		if module.Contains(selected, module.Monitor) {
+			dnsNodes = append(dnsNodes, name)
+		}
+	}
+
+	var dnsResults []cloudflare.SyncResult
+	if !*skipDNS && len(dnsNodes) > 0 && strings.EqualFold(cfg.DNS.Provider, config.DefaultDNSProvider) && strings.TrimSpace(cfg.DNS.ZoneID) != "" {
+		dnsResults, err = a.syncCloudflare(ctx, paths, cfg, dnsNodes, *dryRun)
+		if err != nil {
+			return fmt.Errorf("dns sync failed (pass --skip-dns to bypass): %w", err)
+		}
+	}
+
+	deployResults := make([]*deploy.ModuleUpResult, 0, len(nodes))
+	for _, name := range nodes {
+		node := cfg.Nodes[name]
+		selected := nodeSelections[name]
+		portCtx := resolvePortContext(node, selected)
+		bundles, err := render.RenderModules(cfg, paths.ConfigDir, name, selected, portCtx)
+		if err != nil {
+			return err
+		}
+		res, err := deploy.UpModules(ctx, a.SSHRunner, node, bundles, deploy.ModuleUpOptions{
+			DryRun:     *dryRun,
+			Foreground: *foreground,
+			ConfirmFW:  *confirmFW,
+		})
+		if err != nil {
+			return err
+		}
+		deployResults = append(deployResults, res)
+	}
+
+	if *asJSON {
+		return a.writeJSON(map[string]any{
+			"dry_run": *dryRun,
+			"dns":     dnsResults,
+			"nodes":   deployResults,
+		})
+	}
+
+	if len(dnsResults) > 0 {
+		fmt.Fprintln(a.Stdout, "DNS sync:")
+		for _, r := range dnsResults {
+			fmt.Fprintf(a.Stdout, "  %s: %s %s -> %s (%s)\n", r.Node, r.RecordType, r.Domain, r.IP, r.Action)
+		}
+	}
+	for _, res := range deployResults {
+		mode := "Deployed"
+		if res.DryRun {
+			mode = "[dry-run] Would deploy"
+		}
+		execKind := "systemd-run (system.slice)"
+		if !res.Detached {
+			execKind = "foreground"
+		}
+		fmt.Fprintf(a.Stdout, "%s %s (%s) modules=[%s] mode=%s\n", mode, res.Node, res.Host, strings.Join(res.Modules, ","), execKind)
+		fmt.Fprintf(a.Stdout, "  run_id:   %s (unit: %s)\n", res.RunID, res.Unit)
+		fmt.Fprintf(a.Stdout, "  log:      %s\n", res.RemoteLogPath)
+		if res.FirewallStatus != "" {
+			fmt.Fprintf(a.Stdout, "  firewall: %s\n", res.FirewallStatus)
+			if res.FirewallStatus == "pending_confirm" {
+				fmt.Fprintf(a.Stdout, "  next:     verify SSH access, then run `wander vps up %s --modules base --confirm-fw` before watchdog rollback\n", res.Node)
+			}
+		}
+		if res.InitialCredsPath != "" && !res.DryRun {
+			fmt.Fprintf(a.Stdout, "  creds:    wander vps creds %s\n", res.Node)
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdVPSDrift(ctx context.Context, globalCfg string, args []string) error {
+	fs := flag.NewFlagSet("vps drift", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	cfgFlag := fs.String("config", globalCfg, "config path override")
+	modulesFlag := fs.String("modules", "", "comma-separated independent modules to audit (e.g. base,monitor)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "Usage: wander vps drift <node|all> [--modules base,monitor] [--json]\n")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: wander vps drift <node|all> [--modules base,monitor] [--json]")
+	}
+	target := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+
+	paths, err := config.ResolvePaths(*cfgFlag)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		return err
+	}
+	nodes, err := cfg.ResolveVPSNodes(target)
+	if err != nil {
+		return err
+	}
+
+	reports := make([]*deploy.NodeDriftReport, 0, len(nodes))
+	anyDrifted := false
+	for _, name := range nodes {
+		node := cfg.Nodes[name]
+		selected, err := module.ResolveSelection(node.Modules, *modulesFlag, []string{module.Monitor})
+		if err != nil {
+			return fmt.Errorf("node %q: %w", name, err)
+		}
+		portCtx := resolvePortContext(node, selected)
+		bundles, err := render.RenderModules(cfg, paths.ConfigDir, name, selected, portCtx)
+		if err != nil {
+			return err
+		}
+		rep, err := deploy.DriftAudit(ctx, a.SSHRunner, node, bundles, portCtx)
+		if err != nil {
+			return err
+		}
+		if rep.Drifted {
+			anyDrifted = true
+		}
+		reports = append(reports, rep)
+	}
+
+	if *asJSON {
+		if err := a.writeJSON(reports); err != nil {
+			return err
+		}
+		if anyDrifted {
+			return &exitCodeError{code: 1}
+		}
+		return nil
+	}
+
+	for _, rep := range reports {
+		status := "IN_SYNC"
+		if rep.Drifted {
+			status = "DRIFTED"
+		}
+		fmt.Fprintf(a.Stdout, "[%s] %s (%s) modules=[%s]\n", status, rep.Node, rep.Host, strings.Join(rep.Modules, ","))
+		if len(rep.Items) == 0 {
+			fmt.Fprintln(a.Stdout, "  zero drift")
+			continue
+		}
+		for _, item := range rep.Items {
+			fmt.Fprintf(a.Stdout, "  - [%s] %s: expected=%s actual=%s\n", item.Module, item.Resource, item.Expected, item.Actual)
+		}
+	}
+	if anyDrifted {
+		return &exitCodeError{code: 1}
+	}
+	return nil
 }
 
 func (a *App) cmdVPSMon(ctx context.Context, globalCfg string, args []string) error {
@@ -857,17 +1197,19 @@ func (a *App) cmdVPSVerify(ctx context.Context, globalCfg string, args []string)
 	fs := flag.NewFlagSet("vps verify", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	cfgFlag := fs.String("config", globalCfg, "config path override")
+	modulesFlag := fs.String("modules", "", "comma-separated independent modules to verify (e.g. base,monitor)")
 	scheme := fs.String("scheme", "https", "URL scheme when endpoint_url is unset (https or http)")
+	skipDNS := fs.Bool("skip-dns", false, "skip public DNS resolution check for monitor verification")
 	asJSON := fs.Bool("json", false, "output JSON")
 	fs.Usage = func() {
-		fmt.Fprintf(a.Stderr, "Usage: wander vps verify <node|all> [--scheme https|http] [--json]\n")
+		fmt.Fprintf(a.Stderr, "Usage: wander vps verify <node|all> [--modules base,monitor] [--scheme https|http] [--skip-dns] [--json]\n")
 		fs.PrintDefaults()
 	}
 	if err := parseFlagsFlexible(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: wander vps verify <node|all> [--json]")
+		return errors.New("usage: wander vps verify <node|all> [--modules base,monitor] [--json]")
 	}
 	target := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 
@@ -886,15 +1228,53 @@ func (a *App) cmdVPSVerify(ctx context.Context, globalCfg string, args []string)
 
 	opts := probe.VerifyOptions{
 		Scheme:     *scheme,
+		SkipDNS:    *skipDNS,
 		HTTPClient: a.HTTPClient,
 		LookupHost: a.LookupHost,
 	}
 	reports := make([]*probe.NodeVerifyReport, 0, len(nodes))
 	allOK := true
 	for _, name := range nodes {
-		rep, err := probe.VerifyNode(ctx, cfg, paths.ConfigDir, name, opts)
+		node := cfg.Nodes[name]
+		selected, err := module.ResolveSelection(node.Modules, *modulesFlag, []string{module.Monitor})
 		if err != nil {
-			return err
+			return fmt.Errorf("node %q: %w", name, err)
+		}
+		portCtx := resolvePortContext(node, selected)
+
+		rep := &probe.NodeVerifyReport{
+			Node:   name,
+			Domain: node.Domain,
+			OK:     true,
+		}
+		if module.Contains(selected, module.Base) {
+			baseBundle, err := render.RenderBaseModule(cfg, name, portCtx)
+			if err != nil {
+				return err
+			}
+			baseChecks, err := deploy.VerifyBaseModule(ctx, a.SSHRunner, node, baseBundle, portCtx)
+			if err != nil {
+				return err
+			}
+			for _, c := range baseChecks {
+				rep.Checks = append(rep.Checks, c)
+				if !c.OK {
+					rep.OK = false
+				}
+			}
+		}
+		if module.Contains(selected, module.Monitor) {
+			monRep, err := probe.VerifyNode(ctx, cfg, paths.ConfigDir, name, opts)
+			if err != nil {
+				return err
+			}
+			rep.BaseURL = monRep.BaseURL
+			for _, c := range monRep.Checks {
+				rep.Checks = append(rep.Checks, c)
+				if !c.OK {
+					rep.OK = false
+				}
+			}
 		}
 		if !rep.OK {
 			allOK = false
@@ -917,13 +1297,20 @@ func (a *App) cmdVPSVerify(ctx context.Context, globalCfg string, args []string)
 		if !rep.OK {
 			status = "FAIL"
 		}
-		fmt.Fprintf(a.Stdout, "[%s] %s (%s)\n", status, rep.Node, rep.BaseURL)
+		targetLabel := rep.BaseURL
+		if targetLabel == "" {
+			targetLabel = rep.Domain
+		}
+		if targetLabel == "" {
+			targetLabel = "host"
+		}
+		fmt.Fprintf(a.Stdout, "[%s] %s (%s)\n", status, rep.Node, targetLabel)
 		for _, c := range rep.Checks {
 			mark := "OK"
 			if !c.OK {
 				mark = "FAIL"
 			}
-			fmt.Fprintf(a.Stdout, "  %-18s %-4s  %s\n", c.Name, mark, c.Detail)
+			fmt.Fprintf(a.Stdout, "  %-20s %-4s  %s\n", c.Name, mark, c.Detail)
 		}
 	}
 	if !allOK {

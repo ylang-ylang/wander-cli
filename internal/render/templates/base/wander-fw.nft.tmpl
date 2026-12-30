@@ -1,0 +1,36 @@
+# Managed by wander CLI (module: base) for {{.NodeName}}
+# Independent nftables table — never modifies /etc/nftables.conf.
+table inet wander_fw
+delete table inet wander_fw
+
+table inet wander_fw {
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        # Loopback and established connections
+        iifname "lo" accept
+        ct state established,related accept
+        ct state invalid drop
+
+        # Essential ICMP / ICMPv6
+        ip protocol icmp accept
+        ip6 nexthdr icmpv6 accept
+
+        # Container bridge interfaces
+        iifname "docker0" accept
+        iifname "br-*" accept
+
+        # SSH (preflight-verified listening port)
+        tcp dport {{.SSHDPort}} accept
+{{- if .AllowedTCPExpr}}
+
+        # Public TCP ports aggregated from base config and enabled modules
+        tcp dport {{.AllowedTCPExpr}} accept
+{{- end}}
+{{- if .AllowedUDPExpr}}
+
+        # Public UDP ports aggregated from base config and enabled modules
+        udp dport {{.AllowedUDPExpr}} accept
+{{- end}}
+    }
+}

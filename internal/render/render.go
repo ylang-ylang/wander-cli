@@ -16,7 +16,7 @@ import (
 	"github.com/ylang-ylang/wander-cli/internal/config"
 )
 
-//go:embed templates/*
+//go:embed templates
 var templateFS embed.FS
 
 const (

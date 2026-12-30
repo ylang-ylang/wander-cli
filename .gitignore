@@ -1,5 +1,6 @@
 /dist/
 /wander
+/sim/.state/
 *.test
 *.out
 coverage.txt

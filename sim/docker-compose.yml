@@ -1,0 +1,43 @@
+services:
+  sim-vps-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wander-sim-vps:local
+    container_name: wander-sim-vps-1
+    hostname: sim-vps-1
+    privileged: true
+    cgroup: private
+    stop_signal: SIGRTMIN+3
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    volumes:
+      - sim-vps-1-docker:/var/lib/docker
+    ports:
+      - "127.0.0.1:2221:22"
+
+  sim-vps-2:
+    profiles: ["federation"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: wander-sim-vps:local
+    container_name: wander-sim-vps-2
+    hostname: sim-vps-2
+    privileged: true
+    cgroup: private
+    stop_signal: SIGRTMIN+3
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    volumes:
+      - sim-vps-2-docker:/var/lib/docker
+    ports:
+      - "127.0.0.1:2222:22"
+
+volumes:
+  sim-vps-1-docker:
+  sim-vps-2-docker:

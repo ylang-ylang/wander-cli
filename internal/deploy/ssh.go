@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -84,6 +85,9 @@ func SSHArgs(node *config.NodeConfig, remoteCmd string) ([]string, error) {
 		"-o", "StrictHostKeyChecking=accept-new",
 		"-o", "ConnectTimeout=15",
 		"-p", strconv.Itoa(node.SSHPort),
+	}
+	if kh := strings.TrimSpace(os.Getenv("WANDER_SSH_KNOWN_HOSTS")); kh != "" {
+		args = append(args, "-o", "UserKnownHostsFile="+kh)
 	}
 	if strings.TrimSpace(node.SSHKey) != "" {
 		expanded, err := config.ExpandHome(strings.TrimSpace(node.SSHKey))

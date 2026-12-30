@@ -33,6 +33,7 @@ type NodeVerifyReport struct {
 // VerifyOptions configures HTTP/DNS probing (injectable for unit tests).
 type VerifyOptions struct {
 	Scheme     string
+	SkipDNS    bool
 	Timeout    time.Duration
 	HTTPClient *http.Client
 	LookupHost func(ctx context.Context, host string) ([]string, error)
@@ -101,16 +102,18 @@ func VerifyNode(ctx context.Context, cfg *config.Config, configDir, nodeName str
 		}
 	}
 
-	// 1. DNS resolution
-	ips, dnsErr := opts.lookup()(ctx, node.Domain)
-	if dnsErr != nil {
-		addCheck("dns", false, fmt.Sprintf("lookup %s failed: %v", node.Domain, dnsErr))
-	} else if len(ips) == 0 {
-		addCheck("dns", false, fmt.Sprintf("no DNS records returned for %s", node.Domain))
-	} else if node.PublicIP != "" && !slices.Contains(ips, node.PublicIP) {
-		addCheck("dns", false, fmt.Sprintf("%s resolved to %v, expected %s", node.Domain, ips, node.PublicIP))
-	} else {
-		addCheck("dns", true, fmt.Sprintf("%s -> %s", node.Domain, strings.Join(ips, ", ")))
+	// 1. DNS resolution (optional when --skip-dns is used for local/offline verification)
+	if !opts.SkipDNS {
+		ips, dnsErr := opts.lookup()(ctx, node.Domain)
+		if dnsErr != nil {
+			addCheck("dns", false, fmt.Sprintf("lookup %s failed: %v", node.Domain, dnsErr))
+		} else if len(ips) == 0 {
+			addCheck("dns", false, fmt.Sprintf("no DNS records returned for %s", node.Domain))
+		} else if node.PublicIP != "" && !slices.Contains(ips, node.PublicIP) {
+			addCheck("dns", false, fmt.Sprintf("%s resolved to %v, expected %s", node.Domain, ips, node.PublicIP))
+		} else {
+			addCheck("dns", true, fmt.Sprintf("%s -> %s", node.Domain, strings.Join(ips, ", ")))
+		}
 	}
 
 	// 2. /register permanently returns 404

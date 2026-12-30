@@ -150,3 +150,85 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("expected eu1.basic.json removed after node rm")
 	}
 }
+
+func TestCLIModularCommandsRenderUpDriftVerify(t *testing.T) {
+	cfgDir := filepath.Join(t.TempDir(), "wander-mod")
+	renderDir := filepath.Join(t.TempDir(), "rendered-mod")
+
+	run := func(app *App, args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		app.Stdout = &out
+		app.Stderr = &errBuf
+		code := app.Run(context.Background(), args)
+		return code, out.String(), errBuf.String()
+	}
+
+	app := &App{}
+	code, _, errOut := run(app, "init", "--dir", cfgDir, "--domain", "example.com")
+	if code != 0 {
+		t.Fatalf("init failed: %s", errOut)
+	}
+
+	// Add solo-base node (no domain required!) and combined base+monitor node.
+	code, _, errOut = run(app, "--config", cfgDir, "node", "add",
+		"--name", "baseonly", "--type", "vps", "--host", "203.0.113.30", "--modules", "base")
+	if code != 0 {
+		t.Fatalf("node add baseonly failed: code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = run(app, "--config", cfgDir, "node", "add",
+		"--name", "full1", "--type", "vps", "--host", "203.0.113.31", "--modules", "base,monitor")
+	if code != 0 {
+		t.Fatalf("node add full1 failed: code=%d err=%q", code, errOut)
+	}
+
+	// Render solo base and combined node.
+	code, out, errOut := run(app, "--config", cfgDir, "vps", "render", "all", "--out", renderDir, "--json")
+	if code != 0 {
+		t.Fatalf("vps render all failed: code=%d err=%q", code, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(renderDir, "baseonly", "base", "wander-fw.nft")); err != nil {
+		t.Fatalf("missing rendered baseonly/base/wander-fw.nft: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(renderDir, "baseonly", "monitor")); !os.IsNotExist(err) {
+		t.Fatalf("solo base node should not render monitor dir, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(renderDir, "full1", "monitor", "compose.yaml")); err != nil {
+		t.Fatalf("missing rendered full1/monitor/compose.yaml: %v", err)
+	}
+	if !strings.Contains(out, `"fingerprint"`) {
+		t.Fatalf("expected fingerprint in render JSON: %s", out)
+	}
+
+	// vps up --dry-run (no SSH call) and live detached / foreground / --confirm-fw.
+	stub := &stubRunner{stdout: "WANDER_FW_STATUS=pending_confirm\n[wander] deploy complete\n"}
+	app.SSHRunner = stub
+
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "up", "baseonly", "--dry-run", "--skip-dns")
+	if code != 0 || stub.calls != 0 || !strings.Contains(out, "[dry-run]") {
+		t.Fatalf("vps up dry-run failed: code=%d calls=%d out=%q err=%q", code, stub.calls, out, errOut)
+	}
+
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "up", "baseonly", "--skip-dns")
+	if code != 0 || stub.calls != 1 || !strings.Contains(out, "pending_confirm") || !strings.Contains(out, "systemd-run") {
+		t.Fatalf("vps up detached failed: code=%d calls=%d out=%q err=%q", code, stub.calls, out, errOut)
+	}
+
+	stub.stdout = "WANDER_FW_STATUS=confirmed\n[wander] deploy complete\n"
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "up", "baseonly", "--foreground", "--confirm-fw", "--skip-dns", "--json")
+	if code != 0 || stub.calls != 2 || !strings.Contains(out, `"firewall_status": "confirmed"`) {
+		t.Fatalf("vps up foreground confirm-fw failed: code=%d calls=%d out=%q err=%q", code, stub.calls, out, errOut)
+	}
+
+	// vps drift reports drift (exit 1) when remote snapshot shows missing manifest/firewall.
+	stub.stdout = `{"manifest_exists":false,"manifest_mode":"","manifest_modules":{},"dir_modes":{},"file_modes":{},"file_hashes":{},"nft_table_exists":false,"nft_ruleset":"","nftables_conf_clean":true,"docker_user_rules":"","fw_confirmed":"","fw_state_status":"","fw_service_enabled":false,"fw_service_active":false,"watchdog_active":false,"active_conflicts":["crowdsec.service"],"orphan_containers":[],"running_containers":[]}`
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "drift", "baseonly", "--json")
+	if code != 1 || !strings.Contains(out, `"drifted": true`) || !strings.Contains(out, "crowdsec.service") {
+		t.Fatalf("vps drift expected exit 1 & crowdsec drift, got code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// vps verify --modules base reports FAIL (exit 1) on unapplied host without calling HTTP.
+	code, out, errOut = run(app, "--config", cfgDir, "vps", "verify", "baseonly")
+	if code != 1 || !strings.Contains(out, "base_firewall_nft") || !strings.Contains(out, "FAIL") {
+		t.Fatalf("vps verify baseonly expected exit 1, got code=%d out=%q err=%q", code, out, errOut)
+	}
+}

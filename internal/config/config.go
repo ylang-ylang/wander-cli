@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/ylang-ylang/wander-cli/internal/module"
 )
 
 const (
@@ -27,6 +28,8 @@ const (
 	DefaultSSHPort        = 22
 	DefaultQuotaGiB       = 500
 	DefaultResetDay       = 1
+	DefaultWatchdogSec    = 180
+	DefaultJournalMaxUse  = "100M"
 
 	NodeTypeVPS       = "vps"
 	ReverseProxyCaddy = "caddy"
@@ -34,8 +37,12 @@ const (
 )
 
 var (
-	nodeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
-	domainRe   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	nodeNameRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	domainRe       = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	journalSizeRe  = regexp.MustCompile(`^[1-9][0-9]*[KMG]?$`)
+	serviceNameRe  = regexp.MustCompile(`^[a-zA-Z0-9@._-]+$`)
+	containerRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	defaultConflicts = []string{"crowdsec.service", "crowdsec-firewall-bouncer.service"}
 )
 
 // Paths holds resolved configuration and secrets filesystem locations.
@@ -169,23 +176,144 @@ func (p *PeerSpec) UnmarshalTOML(data any) error {
 	}
 }
 
+// BaseModuleConfig holds declarative host baseline configuration under [nodes.<name>.base].
+type BaseModuleConfig struct {
+	FirewallEnabled  *bool    `toml:"firewall_enabled" json:"firewall_enabled,omitempty"`
+	SSHDPort         int      `toml:"sshd_port" json:"sshd_port,omitempty"`
+	AllowedTCPPorts  []int    `toml:"allowed_tcp_ports" json:"allowed_tcp_ports,omitempty"`
+	AllowedUDPPorts  []int    `toml:"allowed_udp_ports" json:"allowed_udp_ports,omitempty"`
+	WatchdogSeconds  int      `toml:"watchdog_seconds" json:"watchdog_seconds,omitempty"`
+	JournalMaxUse    string   `toml:"journal_max_use" json:"journal_max_use,omitempty"`
+	ConflictServices []string `toml:"conflict_services" json:"conflict_services,omitempty"`
+	OrphanContainers []string `toml:"orphan_containers" json:"orphan_containers,omitempty"`
+	CleanupOrphans   *bool    `toml:"cleanup_orphans" json:"cleanup_orphans,omitempty"`
+}
+
+// EffectiveBaseConfig returns a resolved BaseModuleConfig with defaults populated.
+// Note: public ports for other modules (e.g. monitor/caddy 80,443) are NOT hardcoded here;
+// they are aggregated dynamically by AggregateFirewallPorts only when those modules are enabled.
+func (n *NodeConfig) EffectiveBaseConfig() BaseModuleConfig {
+	fwEnabled := true
+	cleanupOrphans := true
+	res := BaseModuleConfig{
+		FirewallEnabled:  &fwEnabled,
+		SSHDPort:         n.SSHPort,
+		WatchdogSeconds:  DefaultWatchdogSec,
+		JournalMaxUse:    DefaultJournalMaxUse,
+		ConflictServices: append([]string(nil), defaultConflicts...),
+		CleanupOrphans:   &cleanupOrphans,
+	}
+	if n.Base == nil {
+		return res
+	}
+	if n.Base.FirewallEnabled != nil {
+		v := *n.Base.FirewallEnabled
+		res.FirewallEnabled = &v
+	}
+	if n.Base.SSHDPort > 0 {
+		res.SSHDPort = n.Base.SSHDPort
+	}
+	if n.Base.AllowedTCPPorts != nil {
+		res.AllowedTCPPorts = append([]int(nil), n.Base.AllowedTCPPorts...)
+	}
+	if n.Base.AllowedUDPPorts != nil {
+		res.AllowedUDPPorts = append([]int(nil), n.Base.AllowedUDPPorts...)
+	}
+	if n.Base.WatchdogSeconds > 0 {
+		res.WatchdogSeconds = n.Base.WatchdogSeconds
+	}
+	if strings.TrimSpace(n.Base.JournalMaxUse) != "" {
+		res.JournalMaxUse = strings.TrimSpace(n.Base.JournalMaxUse)
+	}
+	if n.Base.ConflictServices != nil {
+		res.ConflictServices = append([]string(nil), n.Base.ConflictServices...)
+	}
+	if n.Base.OrphanContainers != nil {
+		res.OrphanContainers = append([]string(nil), n.Base.OrphanContainers...)
+	}
+	if n.Base.CleanupOrphans != nil {
+		v := *n.Base.CleanupOrphans
+		res.CleanupOrphans = &v
+	}
+	return res
+}
+
+// DeclaredModulePorts returns the public TCP and UDP ports required by a single enabled module.
+// Modules are independent: a module contributes ports to base firewall only when enabled alongside base.
+func (n *NodeConfig) DeclaredModulePorts(modName string) (tcp []int, udp []int) {
+	switch modName {
+	case module.Monitor:
+		// Caddy reverse proxy listens publicly on 80 (ACME/redirect) and 443 (HTTPS).
+		// When reverse_proxy == "none", monitor binds strictly to 127.0.0.1 and needs no public ports.
+		if n.ReverseProxy == ReverseProxyCaddy {
+			return []int{80, 443}, nil
+		}
+	}
+	return nil, nil
+}
+
+// AggregateFirewallPorts returns deduplicated, sorted public TCP and UDP ports
+// (excluding sshd_port which gets its own dedicated nft rule) aggregated across
+// base.allowed_*_ports and every enabled module in enabledModules.
+func (n *NodeConfig) AggregateFirewallPorts(enabledModules []string) (tcpPorts []int, udpPorts []int) {
+	baseCfg := n.EffectiveBaseConfig()
+	tcpSet := make(map[int]bool)
+	udpSet := make(map[int]bool)
+
+	for _, p := range baseCfg.AllowedTCPPorts {
+		if p > 0 && p != baseCfg.SSHDPort {
+			tcpSet[p] = true
+		}
+	}
+	for _, p := range baseCfg.AllowedUDPPorts {
+		if p > 0 {
+			udpSet[p] = true
+		}
+	}
+	for _, mod := range enabledModules {
+		t, u := n.DeclaredModulePorts(mod)
+		for _, p := range t {
+			if p > 0 && p != baseCfg.SSHDPort {
+				tcpSet[p] = true
+			}
+		}
+		for _, p := range u {
+			if p > 0 {
+				udpSet[p] = true
+			}
+		}
+	}
+
+	for p := range tcpSet {
+		tcpPorts = append(tcpPorts, p)
+	}
+	for p := range udpSet {
+		udpPorts = append(udpPorts, p)
+	}
+	sort.Ints(tcpPorts)
+	sort.Ints(udpPorts)
+	return tcpPorts, udpPorts
+}
+
 // NodeConfig represents one managed node in wander.toml.
 type NodeConfig struct {
-	Type           string   `toml:"type" json:"type"`
-	Host           string   `toml:"host" json:"host"`
-	SSHUser        string   `toml:"ssh_user" json:"ssh_user"`
-	SSHPort        int      `toml:"ssh_port" json:"ssh_port"`
-	SSHKey         string   `toml:"ssh_key" json:"ssh_key,omitempty"`
-	PublicIP       string   `toml:"public_ip" json:"public_ip"`
-	Domain         string   `toml:"domain" json:"domain"`
-	Provider       string   `toml:"provider" json:"provider,omitempty"`
-	Location       string   `toml:"location" json:"location,omitempty"`
-	QuotaGiB       float64  `toml:"quota_gib" json:"quota_gib"`
-	ResetDay       int      `toml:"reset_day" json:"reset_day"`
-	ReverseProxy   string   `toml:"reverse_proxy" json:"reverse_proxy"`
-	DashboardImage string   `toml:"dashboard_image" json:"dashboard_image"`
-	Peers          PeerSpec `toml:"peers" json:"peers"`
-	EndpointURL    string   `toml:"endpoint_url" json:"endpoint_url,omitempty"`
+	Type           string            `toml:"type" json:"type"`
+	Host           string            `toml:"host" json:"host"`
+	SSHUser        string            `toml:"ssh_user" json:"ssh_user"`
+	SSHPort        int               `toml:"ssh_port" json:"ssh_port"`
+	SSHKey         string            `toml:"ssh_key" json:"ssh_key,omitempty"`
+	PublicIP       string            `toml:"public_ip" json:"public_ip"`
+	Domain         string            `toml:"domain" json:"domain"`
+	Provider       string            `toml:"provider" json:"provider,omitempty"`
+	Location       string            `toml:"location" json:"location,omitempty"`
+	QuotaGiB       float64           `toml:"quota_gib" json:"quota_gib"`
+	ResetDay       int               `toml:"reset_day" json:"reset_day"`
+	ReverseProxy   string            `toml:"reverse_proxy" json:"reverse_proxy"`
+	DashboardImage string            `toml:"dashboard_image" json:"dashboard_image"`
+	Peers          PeerSpec          `toml:"peers" json:"peers"`
+	EndpointURL    string            `toml:"endpoint_url" json:"endpoint_url,omitempty"`
+	Modules        []string          `toml:"modules" json:"modules,omitempty"`
+	Base           *BaseModuleConfig `toml:"base" json:"base,omitempty"`
 
 	peersPresent bool
 }
@@ -295,11 +423,15 @@ func (n *NodeConfig) Validate(name string) error {
 			return fmt.Errorf("node %q: %w", name, err)
 		}
 	}
+	needsMonitorDomain := len(n.Modules) == 0 || module.Contains(n.Modules, module.Monitor)
 	if n.Domain == "" {
-		return fmt.Errorf("node %q: domain is required (set base_domain or --domain)", name)
-	}
-	if err := ValidateDomain(n.Domain); err != nil {
-		return fmt.Errorf("node %q: %w", name, err)
+		if needsMonitorDomain {
+			return fmt.Errorf("node %q: domain is required (set base_domain or --domain)", name)
+		}
+	} else {
+		if err := ValidateDomain(n.Domain); err != nil {
+			return fmt.Errorf("node %q: %w", name, err)
+		}
 	}
 	if n.QuotaGiB < 0 {
 		return fmt.Errorf("node %q: quota_gib must be >= 0", name)
@@ -309,6 +441,44 @@ func (n *NodeConfig) Validate(name string) error {
 	}
 	if n.ReverseProxy != ReverseProxyCaddy && n.ReverseProxy != ReverseProxyNone {
 		return fmt.Errorf("node %q: reverse_proxy %q must be %q or %q", name, n.ReverseProxy, ReverseProxyCaddy, ReverseProxyNone)
+	}
+	if len(n.Modules) > 0 {
+		canonical, err := module.SortAndValidate(n.Modules)
+		if err != nil {
+			return fmt.Errorf("node %q: %w", name, err)
+		}
+		n.Modules = canonical
+	}
+	if n.Base != nil {
+		if n.Base.SSHDPort < 0 || n.Base.SSHDPort > 65535 {
+			return fmt.Errorf("node %q: base.sshd_port %d must be between 1 and 65535", name, n.Base.SSHDPort)
+		}
+		for _, p := range n.Base.AllowedTCPPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("node %q: base.allowed_tcp_ports invalid port %d", name, p)
+			}
+		}
+		for _, p := range n.Base.AllowedUDPPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("node %q: base.allowed_udp_ports invalid port %d", name, p)
+			}
+		}
+		if n.Base.WatchdogSeconds < 0 || n.Base.WatchdogSeconds > 3600 {
+			return fmt.Errorf("node %q: base.watchdog_seconds %d must be between 1 and 3600", name, n.Base.WatchdogSeconds)
+		}
+		if strings.TrimSpace(n.Base.JournalMaxUse) != "" && !journalSizeRe.MatchString(strings.TrimSpace(n.Base.JournalMaxUse)) {
+			return fmt.Errorf("node %q: invalid base.journal_max_use %q (e.g. 100M)", name, n.Base.JournalMaxUse)
+		}
+		for _, svc := range n.Base.ConflictServices {
+			if !serviceNameRe.MatchString(svc) {
+				return fmt.Errorf("node %q: invalid base.conflict_services entry %q", name, svc)
+			}
+		}
+		for _, c := range n.Base.OrphanContainers {
+			if !containerRe.MatchString(c) {
+				return fmt.Errorf("node %q: invalid base.orphan_containers entry %q", name, c)
+			}
+		}
 	}
 	return nil
 }
@@ -450,7 +620,9 @@ func (c *Config) MarshalTOML() string {
 		if n.PublicIP != "" {
 			fmt.Fprintf(&buf, "public_ip = %s\n", strconv.Quote(n.PublicIP))
 		}
-		fmt.Fprintf(&buf, "domain = %s\n", strconv.Quote(n.Domain))
+		if n.Domain != "" {
+			fmt.Fprintf(&buf, "domain = %s\n", strconv.Quote(n.Domain))
+		}
 		if n.Provider != "" {
 			fmt.Fprintf(&buf, "provider = %s\n", strconv.Quote(n.Provider))
 		}
@@ -478,6 +650,59 @@ func (c *Config) MarshalTOML() string {
 		}
 		if n.EndpointURL != "" {
 			fmt.Fprintf(&buf, "endpoint_url = %s\n", strconv.Quote(n.EndpointURL))
+		}
+		if len(n.Modules) > 0 {
+			quoted := make([]string, len(n.Modules))
+			for i, m := range n.Modules {
+				quoted[i] = strconv.Quote(m)
+			}
+			fmt.Fprintf(&buf, "modules = [%s]\n", strings.Join(quoted, ", "))
+		}
+		if n.Base != nil {
+			fmt.Fprintf(&buf, "\n[nodes.%s.base]\n", name)
+			if n.Base.FirewallEnabled != nil {
+				fmt.Fprintf(&buf, "firewall_enabled = %v\n", *n.Base.FirewallEnabled)
+			}
+			if n.Base.SSHDPort > 0 {
+				fmt.Fprintf(&buf, "sshd_port = %d\n", n.Base.SSHDPort)
+			}
+			if n.Base.AllowedTCPPorts != nil {
+				parts := make([]string, len(n.Base.AllowedTCPPorts))
+				for i, p := range n.Base.AllowedTCPPorts {
+					parts[i] = strconv.Itoa(p)
+				}
+				fmt.Fprintf(&buf, "allowed_tcp_ports = [%s]\n", strings.Join(parts, ", "))
+			}
+			if n.Base.AllowedUDPPorts != nil {
+				parts := make([]string, len(n.Base.AllowedUDPPorts))
+				for i, p := range n.Base.AllowedUDPPorts {
+					parts[i] = strconv.Itoa(p)
+				}
+				fmt.Fprintf(&buf, "allowed_udp_ports = [%s]\n", strings.Join(parts, ", "))
+			}
+			if n.Base.WatchdogSeconds > 0 {
+				fmt.Fprintf(&buf, "watchdog_seconds = %d\n", n.Base.WatchdogSeconds)
+			}
+			if strings.TrimSpace(n.Base.JournalMaxUse) != "" {
+				fmt.Fprintf(&buf, "journal_max_use = %s\n", strconv.Quote(strings.TrimSpace(n.Base.JournalMaxUse)))
+			}
+			if n.Base.ConflictServices != nil {
+				quoted := make([]string, len(n.Base.ConflictServices))
+				for i, s := range n.Base.ConflictServices {
+					quoted[i] = strconv.Quote(s)
+				}
+				fmt.Fprintf(&buf, "conflict_services = [%s]\n", strings.Join(quoted, ", "))
+			}
+			if n.Base.OrphanContainers != nil {
+				quoted := make([]string, len(n.Base.OrphanContainers))
+				for i, c := range n.Base.OrphanContainers {
+					quoted[i] = strconv.Quote(c)
+				}
+				fmt.Fprintf(&buf, "orphan_containers = [%s]\n", strings.Join(quoted, ", "))
+			}
+			if n.Base.CleanupOrphans != nil {
+				fmt.Fprintf(&buf, "cleanup_orphans = %v\n", *n.Base.CleanupOrphans)
+			}
 		}
 	}
 	return buf.String()

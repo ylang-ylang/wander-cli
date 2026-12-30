@@ -1,0 +1,11 @@
+# Managed by wander CLI (module: base)
+/opt/wander/state/logs/*.log {
+    daily
+    rotate 7
+    maxsize 20M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}

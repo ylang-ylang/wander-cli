@@ -1,0 +1,13 @@
+[Unit]
+Description=WANDer independent host firewall (table inet wander_fw + DOCKER-USER)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/wander-fw/apply-fw.sh
+ExecReload=/etc/wander-fw/apply-fw.sh
+
+[Install]
+WantedBy=multi-user.target
