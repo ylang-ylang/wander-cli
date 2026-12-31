@@ -40,6 +40,11 @@ type baseTemplateData struct {
 	ConflictServices []string
 	OrphanContainers []string
 	CleanupOrphans   bool
+	SwapEnabled      bool
+	SwapMultiplier   string
+	SwapSizeMB       int
+	SwapSwappiness   int
+	SwapPath         string
 }
 
 func formatNFTPortExpr(ports []int) string {
@@ -115,6 +120,28 @@ func RenderBaseModule(cfg *config.Config, nodeName string, enabledModules []stri
 	if baseCfg.CleanupOrphans != nil {
 		cleanupOrphans = *baseCfg.CleanupOrphans
 	}
+	swapEnabled := true
+	swapMultiplier := config.DefaultSwapMultiplier
+	swapSizeMB := 0
+	swapSwappiness := config.DefaultSwapSwappiness
+	swapPath := config.DefaultSwapPath
+	if baseCfg.Swap != nil {
+		if baseCfg.Swap.Enabled != nil {
+			swapEnabled = *baseCfg.Swap.Enabled
+		}
+		if baseCfg.Swap.Multiplier > 0 {
+			swapMultiplier = baseCfg.Swap.Multiplier
+		}
+		if baseCfg.Swap.SizeMB > 0 {
+			swapSizeMB = baseCfg.Swap.SizeMB
+		}
+		if baseCfg.Swap.Swappiness != nil {
+			swapSwappiness = *baseCfg.Swap.Swappiness
+		}
+		if strings.TrimSpace(baseCfg.Swap.Path) != "" {
+			swapPath = strings.TrimSpace(baseCfg.Swap.Path)
+		}
+	}
 
 	data := baseTemplateData{
 		NodeName:         nodeName,
@@ -129,24 +156,34 @@ func RenderBaseModule(cfg *config.Config, nodeName string, enabledModules []stri
 		ConflictServices: baseCfg.ConflictServices,
 		OrphanContainers: baseCfg.OrphanContainers,
 		CleanupOrphans:   cleanupOrphans,
+		SwapEnabled:      swapEnabled,
+		SwapMultiplier:   strconv.FormatFloat(swapMultiplier, 'f', -1, 64),
+		SwapSizeMB:       swapSizeMB,
+		SwapSwappiness:   swapSwappiness,
+		SwapPath:         swapPath,
 	}
 
 	specs := []struct {
 		tmpl string
 		name string
 		mode fs.FileMode
+		only bool
 	}{
-		{"wander-fw.nft.tmpl", "wander-fw.nft", 0o600},
-		{"apply-fw.sh.tmpl", "apply-fw.sh", 0o700},
-		{"rollback-fw.sh.tmpl", "rollback-fw.sh", 0o700},
-		{"wander-fw.service.tmpl", "wander-fw.service", 0o644},
-		{"journald-limit.conf.tmpl", "journald-limit.conf", 0o644},
-		{"logrotate-wander.tmpl", "logrotate-wander", 0o644},
-		{"apply-base.sh.tmpl", "apply-base.sh", 0o700},
+		{"wander-fw.nft.tmpl", "wander-fw.nft", 0o600, true},
+		{"apply-fw.sh.tmpl", "apply-fw.sh", 0o700, true},
+		{"rollback-fw.sh.tmpl", "rollback-fw.sh", 0o700, true},
+		{"wander-fw.service.tmpl", "wander-fw.service", 0o644, true},
+		{"journald-limit.conf.tmpl", "journald-limit.conf", 0o644, true},
+		{"logrotate-wander.tmpl", "logrotate-wander", 0o644, true},
+		{"99-wander-swap.conf.tmpl", "99-wander-swap.conf", 0o644, swapEnabled},
+		{"apply-base.sh.tmpl", "apply-base.sh", 0o700, true},
 	}
 
 	files := make([]BundleFile, 0, len(specs))
 	for _, sp := range specs {
+		if !sp.only {
+			continue
+		}
 		rendered, err := execBaseTemplate(sp.tmpl, data)
 		if err != nil {
 			return nil, err

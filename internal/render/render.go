@@ -14,17 +14,20 @@ import (
 	"text/template"
 
 	"github.com/ylang-ylang/wander-cli/internal/config"
+	"github.com/ylang-ylang/wander-cli/internal/module"
 )
 
 //go:embed templates
 var templateFS embed.FS
 
 const (
-	DefaultVMPort           = 8428
-	DefaultNodeExporterPort = 9100
-	DefaultExporterPort     = 8490
-	DefaultGatePort         = 8481
-	DefaultDashboardPort    = 8400
+	DefaultVMPort                  = 8428
+	DefaultNodeExporterPort        = 9100
+	DefaultExporterPort            = 8490
+	DefaultProxyTrafficSyslogPort  = 8491
+	DefaultProxyTrafficMetricsPort = 8492
+	DefaultGatePort                = 8481
+	DefaultDashboardPort           = 8400
 )
 
 // BundleFile is one rendered artifact inside a node deployment bundle.
@@ -59,11 +62,14 @@ type templateData struct {
 	ResetDay         int
 	UseCaddy         bool
 	DashboardImage   string
-	VMPort           int
-	NodeExporterPort int
-	ExporterPort     int
-	GatePort         int
-	DashboardPort    int
+	VMPort                  int
+	NodeExporterPort        int
+	ExporterPort            int
+	EnableProxyTraffic      bool
+	ProxyTrafficMetricsPort int
+	ProxyTrafficSyslogPort  int
+	GatePort                int
+	DashboardPort           int
 	VMAuthUser       string
 	VMAuthPass       string
 	GateSecret       string
@@ -159,26 +165,30 @@ func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabled
 	}
 
 	useCaddy := node.EffectiveReverseProxy(enabledModules) == config.ReverseProxyCaddy
+	enableProxyTraffic := module.Contains(enabledModules, module.Proxy) || module.Contains(enabledModules, module.Ingress)
 	quotaBytes := int64(math.Round(node.QuotaGiB * 1024 * 1024 * 1024))
 	data := templateData{
-		NodeName:         nodeName,
-		Title:            compactTitle(node.Domain, nodeName),
-		Domain:           node.Domain,
-		Provider:         node.Provider,
-		Location:         node.Location,
-		QuotaBytes:       quotaBytes,
-		ResetDay:         node.ResetDay,
-		UseCaddy:         useCaddy,
-		DashboardImage:   node.DashboardImage,
-		VMPort:           DefaultVMPort,
-		NodeExporterPort: DefaultNodeExporterPort,
-		ExporterPort:     DefaultExporterPort,
-		GatePort:         DefaultGatePort,
-		DashboardPort:    DefaultDashboardPort,
-		VMAuthUser:       selfSec.Username,
-		VMAuthPass:       selfSec.Password,
-		GateSecret:       selfSec.GateSecret,
-		DashSourcesJSON:  string(sourcesJSON),
+		NodeName:                nodeName,
+		Title:                   compactTitle(node.Domain, nodeName),
+		Domain:                  node.Domain,
+		Provider:                node.Provider,
+		Location:                node.Location,
+		QuotaBytes:              quotaBytes,
+		ResetDay:                node.ResetDay,
+		UseCaddy:                useCaddy,
+		DashboardImage:          node.DashboardImage,
+		VMPort:                  DefaultVMPort,
+		NodeExporterPort:        DefaultNodeExporterPort,
+		ExporterPort:            DefaultExporterPort,
+		EnableProxyTraffic:      enableProxyTraffic,
+		ProxyTrafficMetricsPort: DefaultProxyTrafficMetricsPort,
+		ProxyTrafficSyslogPort:  DefaultProxyTrafficSyslogPort,
+		GatePort:                DefaultGatePort,
+		DashboardPort:           DefaultDashboardPort,
+		VMAuthUser:              selfSec.Username,
+		VMAuthPass:              selfSec.Password,
+		GateSecret:              selfSec.GateSecret,
+		DashSourcesJSON:         string(sourcesJSON),
 	}
 
 	specs := []struct {
@@ -191,6 +201,7 @@ func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabled
 		{"compose.yaml.tmpl", "compose.yaml", 0o644, false, true},
 		{"gate.py.tmpl", "gate.py", 0o755, false, true},
 		{"traffic-exporter.py.tmpl", "traffic-exporter.py", 0o755, false, true},
+		{"proxy-traffic-exporter.py.tmpl", "proxy-traffic-exporter.py", 0o755, false, data.EnableProxyTraffic},
 		{"vm-scrape.yml.tmpl", "vm-scrape.yml", 0o644, false, true},
 		{"vm.env.tmpl", "vm.env", 0o600, true, true},
 		{"dashboard.env.tmpl", "dashboard.env", 0o600, true, true},
@@ -229,10 +240,14 @@ func WriteBundle(bundle *Bundle, outDir string) ([]string, error) {
 	}
 
 	hasCaddy := false
+	hasProxyTraffic := false
 	written := make([]string, 0, len(bundle.Files))
 	for _, f := range bundle.Files {
 		if f.Name == "Caddyfile" {
 			hasCaddy = true
+		}
+		if f.Name == "proxy-traffic-exporter.py" {
+			hasProxyTraffic = true
 		}
 		target := filepath.Join(outDir, f.Name)
 		if f.Secret {
@@ -258,6 +273,9 @@ func WriteBundle(bundle *Bundle, outDir string) ([]string, error) {
 
 	if !hasCaddy {
 		_ = os.Remove(filepath.Join(outDir, "Caddyfile"))
+	}
+	if !hasProxyTraffic {
+		_ = os.Remove(filepath.Join(outDir, "proxy-traffic-exporter.py"))
 	}
 	return written, nil
 }

@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+# Symmetric WANDer proxy-traffic attribution exporter rendered by wander CLI.
+# Ingests HAProxy tls_in syslog lines (UDP loopback) and tails Xray access.log
+# (read-only mount) to expose:
+#   * wander_proxy_bytes_total{service,email,src_ip,sni,instance}
+#   * wander_proxy_dst_bytes_total{service,email,src_ip,dst,instance}
+#   * haproxy_tlsin_bytes_total / haproxy_tlsin_sessions_total{src_ip,backend,instance}
+#   * xray_proxy_connections_total{email,dest_domain,instance}
+import calendar
+import os
+import re
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import BaseRequestHandler, ThreadingUDPServer
+
+BIND_HOST = os.environ.get("PROXY_TRAFFIC_BIND_HOST", "127.0.0.1")
+METRICS_PORT = int(os.environ.get("PROXY_TRAFFIC_METRICS_PORT", "<<<.ProxyTrafficMetricsPort>>>"))
+SYSLOG_PORT = int(os.environ.get("PROXY_TRAFFIC_SYSLOG_PORT", "<<<.ProxyTrafficSyslogPort>>>"))
+XRAY_LOG = os.environ.get("PROXY_TRAFFIC_XRAY_LOG", "/var/log/xray/access.log")
+INSTANCE = <<<printf "%q" .NodeName>>>
+HEALTH_PATH = "/healthz"
+
+DEST_TOP = 50
+SRC_TOP = 100
+SNI_TOP = 50
+DST_TOP = 200
+MAX_KEYS_PER_EMAIL = 500
+CORRELATION_WINDOW_SECONDS = 10.0
+PENDING_RETRY_SECONDS = 12.0
+MAX_PENDING_HAPROXY = 4096
+RECENT_TTL_SECONDS = 48 * 3600
+MAX_RECENT_KEYS = 8192
+PROXY_ROW_CAP = 8192
+
+SYSLOG_LINE_RE = re.compile(r"\bhaproxy\[\d+\]:\s*(.*)$")
+TLSIN_RE = re.compile(
+    r"^(?P<src>\S+):(?P<sport>[0-9]+) \[(?P<date>[^\]]+)\] "
+    r"(?P<fe>\S+) (?P<be>[^/]+)/(?P<server>\S+) "
+    r"(?P<times>[0-9+/-]+) (?P<bytes>[0-9+]+) (?P<ts>[A-Za-z-]+) "
+    r"(?P<conns>[0-9/-]+) (?P<queues>[0-9/-]+)"
+    r"(?: sni=(?P<sni>\S+))?(?: up=(?P<up>[0-9+]+))?$"
+)
+XRAY_SESSION_RE = re.compile(
+    r"^(?P<ts>\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})(?:\.(?P<frac>\d+))?"
+    r" from (?P<src>\S+):(?P<sport>[0-9]+) accepted tcp:(?P<dest>\S+)"
+    r"(?: \[[^\]]*\])?(?:\s+email:\s*(?P<email>\S+))?\s*$"
+)
+UNSAFE = re.compile(r'["\\\n\r]')
+
+_lock = threading.Lock()
+_xray_counts = {}
+_xray_overflow = {}
+_xray_offset = 0
+_xray_ino = None
+_xray_pending = b""
+_haproxy_rows = {}
+_xray_recent = {}
+_proxy_rows = {}
+_proxy_overflow = 0
+_pinned_src = set()
+_pinned_sni = set()
+_proxy_dst_rows = {}
+_proxy_dst_overflow = 0
+_pinned_dst = set()
+_pinned_dst_src = set()
+_pending_haproxy = []
+
+
+def sanitize(value: str) -> str:
+    return UNSAFE.sub("_", value)
+
+
+def parse_xray_session(line: str):
+    match = XRAY_SESSION_RE.match(line)
+    if match is None:
+        return None
+    host, sep, port = match.group("dest").rpartition(":")
+    if not sep or not port.isdigit():
+        return None
+    try:
+        epoch = time.mktime(time.strptime(match.group("ts"), "%Y/%m/%d %H:%M:%S"))
+        frac = match.group("frac")
+        if frac:
+            epoch += int(frac) / 10 ** len(frac)
+    except (ValueError, OverflowError):
+        return None
+    src = match.group("src")
+    if src.startswith("["):
+        src = src[1:src.rfind("]")] if "]" in src else src
+    return epoch, src, int(match.group("sport")), host, match.group("email") or "unknown"
+
+
+def record_xray(email: str, host: str) -> None:
+    email = sanitize(email)
+    host = sanitize(host)
+    counts = _xray_counts.setdefault(email, {})
+    if host in counts:
+        counts[host] += 1
+        return
+    if len(counts) >= MAX_KEYS_PER_EMAIL:
+        _xray_overflow[email] = _xray_overflow.get(email, 0) + 1
+        return
+    counts[host] = 1
+
+
+def remember_xray(src_ip: str, sport: int, epoch: float, email: str, host: str) -> None:
+    key = (sanitize(src_ip), sport)
+    _xray_recent.setdefault(key, []).append((epoch, sanitize(email), sanitize(host) or "_unknown"))
+
+
+def prune_recent(now: float) -> None:
+    horizon = now - RECENT_TTL_SECONDS
+    for key in [k for k, entries in _xray_recent.items() if all(ts < horizon for ts, _, _ in entries)]:
+        del _xray_recent[key]
+    overflow = len(_xray_recent) - MAX_RECENT_KEYS
+    if overflow > 0:
+        by_age = sorted(_xray_recent.items(), key=lambda item: item[1][-1][0])
+        for key, _ in by_age[:overflow]:
+            del _xray_recent[key]
+
+
+def tail_xray() -> None:
+    global _xray_offset, _xray_ino, _xray_pending
+    try:
+        st = os.stat(XRAY_LOG)
+    except OSError:
+        return
+    if st.st_ino != _xray_ino or st.st_size < _xray_offset:
+        _xray_offset = 0
+        _xray_pending = b""
+        _xray_ino = st.st_ino
+    if st.st_size == _xray_offset:
+        return
+    pending = _xray_pending if isinstance(_xray_pending, bytes) else _xray_pending.encode("utf-8")
+    sessions = 0
+    try:
+        with open(XRAY_LOG, "rb") as handle:
+            handle.seek(_xray_offset)
+            while True:
+                chunk = handle.readline()
+                if not chunk:
+                    break
+                pending += chunk
+                _xray_offset = handle.tell()
+                if not chunk.endswith(b"\n"):
+                    break
+                line = pending[:-1].decode("utf-8", "replace")
+                pending = b""
+                session = parse_xray_session(line)
+                if session is None:
+                    continue
+                epoch, src_ip, sport, host, email = session
+                record_xray(email, host)
+                if src_ip not in ("127.0.0.1", "::1"):
+                    remember_xray(src_ip, sport, epoch, email, host)
+                    sessions += 1
+                    if sessions % 4096 == 0:
+                        prune_recent(time.time())
+    except OSError:
+        return
+    prune_recent(time.time())
+    _xray_pending = pending
+
+
+def correlate_session(src_ip: str, sport: int, accept_epoch):
+    entries = _xray_recent.get((src_ip, sport))
+    if not entries:
+        return None
+    if accept_epoch is None:
+        matched = entries.pop()
+    else:
+        best = None
+        for index, (ts, _email, _host) in enumerate(entries):
+            delta = abs(ts - accept_epoch)
+            if delta <= CORRELATION_WINDOW_SECONDS and (best is None or delta < best[0]):
+                best = (delta, index)
+        if best is None:
+            return None
+        matched = entries.pop(best[1])
+    if not entries:
+        del _xray_recent[(src_ip, sport)]
+    return matched[1], matched[2]
+
+
+def parse_tlsin_session(line: str):
+    match = TLSIN_RE.match(line)
+    if match is None or match.group("fe") != "tls_in":
+        return None
+    backend = match.group("be")
+    if backend == "reject_unknown":
+        return None
+    try:
+        down = int(match.group("bytes").lstrip("+"))
+        raw_up = match.group("up")
+        up = int(raw_up.lstrip("+")) if raw_up else 0
+        byt = down + up
+    except ValueError:
+        return None
+    accept_epoch = None
+    base, _, frac = match.group("date").partition(".")
+    try:
+        accept_epoch = float(calendar.timegm(time.strptime(base, "%d/%b/%Y:%H:%M:%S")))
+        if frac:
+            accept_epoch += int(frac) / 10 ** len(frac)
+    except (ValueError, OverflowError):
+        accept_epoch = None
+    return (match.group("src"), int(match.group("sport")), accept_epoch, backend, byt, match.group("sni"))
+
+
+def service_of_backend(backend: str) -> str:
+    if backend == "xray_reality":
+        return "xray"
+    if backend.startswith("frp_"):
+        return "frp"
+    if backend.startswith("derp_"):
+        return "derp"
+    if backend in ("vm_tls_loopback", "sub_tls_loopback"):
+        return "monitor"
+    if backend.startswith("static_"):
+        return "static"
+    return "other"
+
+
+def sni_label(sni) -> str:
+    if sni is None or sni in ("", "-"):
+        return "_non_tls"
+    return sni
+
+
+def add_proxy_row(service: str, email: str, src_ip: str, sni: str, byt: int) -> None:
+    global _proxy_overflow
+    key = (sanitize(service), sanitize(email), sanitize(src_ip), sanitize(sni))
+    if key in _proxy_rows:
+        _proxy_rows[key] += byt
+        return
+    if len(_proxy_rows) >= PROXY_ROW_CAP:
+        _proxy_overflow += byt
+        return
+    _proxy_rows[key] = byt
+
+
+def add_xray_proxy_rows(email: str, src_ip: str, sni: str, dst: str, byt: int) -> None:
+    global _proxy_dst_overflow
+    add_proxy_row("xray", email, src_ip, sni, byt)
+    key = (sanitize(email), sanitize(src_ip), sanitize(dst))
+    if key in _proxy_dst_rows:
+        _proxy_dst_rows[key] += byt
+    elif len(_proxy_dst_rows) < PROXY_ROW_CAP:
+        _proxy_dst_rows[key] = byt
+    else:
+        _proxy_dst_overflow += byt
+
+
+def record_tlsin(session, arrival: float) -> None:
+    src_ip, sport, accept_epoch, backend, byt, sni = session
+    row = _haproxy_rows.setdefault((sanitize(src_ip), sanitize(backend)), [0, 0])
+    row[0] += byt
+    row[1] += 1
+    service = service_of_backend(backend)
+    if service != "xray":
+        add_proxy_row(service, "unknown", src_ip, sni_label(sni), byt)
+        return
+    match = correlate_session(sanitize(src_ip), sport, accept_epoch)
+    if match is None:
+        if len(_pending_haproxy) >= MAX_PENDING_HAPROXY:
+            old = _pending_haproxy.pop(0)
+            add_xray_proxy_rows("unknown", old[1], sni_label(old[5]), "_unknown", old[4])
+        _pending_haproxy.append([arrival, sanitize(src_ip), sport, accept_epoch, byt, sni])
+        return
+    email, dst = match
+    add_xray_proxy_rows(email, src_ip, sni_label(sni), dst, byt)
+
+
+def drain_pending(now: float) -> None:
+    global _pending_haproxy
+    if not _pending_haproxy:
+        return
+    kept = []
+    for arrival, src_ip, sport, accept_epoch, byt, sni in _pending_haproxy:
+        match = correlate_session(src_ip, sport, accept_epoch)
+        if match is None and now - arrival <= PENDING_RETRY_SECONDS:
+            kept.append([arrival, src_ip, sport, accept_epoch, byt, sni])
+            continue
+        email, dst = match if match is not None else ("unknown", "_unknown")
+        add_xray_proxy_rows(email, src_ip, sni_label(sni), dst, byt)
+    _pending_haproxy = kept
+
+
+def correlation_loop() -> None:
+    while True:
+        time.sleep(1.0)
+        with _lock:
+            tail_xray()
+            now = time.time()
+            prune_recent(now)
+            drain_pending(now)
+
+
+def syslog_line(payload: bytes):
+    try:
+        text = payload.decode("utf-8", "replace")
+    except Exception:
+        return None
+    match = SYSLOG_LINE_RE.search(text)
+    return match.group(1) if match else None
+
+
+def _sample(name: str, labels, value: int) -> str:
+    pairs = ",".join(f'{key}="{value}"' for key, value in labels)
+    return f"{name}{{{pairs}}} {value}"
+
+
+def _select_monotonic_top(totals, pinned, limit: int):
+    if not totals:
+        pinned.clear()
+        return set()
+    pinned.intersection_update(totals)
+    if len(pinned) < limit:
+        remaining = limit - len(pinned)
+        candidates = [(k, v) for k, v in totals.items() if k not in pinned]
+        candidates.sort(key=lambda item: (-item[1], item[0]))
+        for k, _ in candidates[:remaining]:
+            pinned.add(k)
+    return set(pinned)
+
+
+def exposition() -> str:
+    with _lock:
+        tail_xray()
+        lines = [
+            "# HELP xray_proxy_connections_total Accepted xray proxy sessions by client email and destination host.",
+            "# TYPE xray_proxy_connections_total counter",
+            "# HELP haproxy_tlsin_bytes_total TLS edge session bytes (tcplog bytes_read) by source IP and backend.",
+            "# TYPE haproxy_tlsin_bytes_total counter",
+            "# HELP haproxy_tlsin_sessions_total TLS edge sessions logged by source IP and backend.",
+            "# TYPE haproxy_tlsin_sessions_total counter",
+            "# HELP wander_proxy_bytes_total TLS edge session bytes by service layer, xray client email, source IP and SNI.",
+            "# TYPE wander_proxy_bytes_total counter",
+            "# HELP wander_proxy_dst_bytes_total Xray TLS edge session bytes by correlated destination.",
+            "# TYPE wander_proxy_dst_bytes_total counter",
+        ]
+        instance = sanitize(INSTANCE)
+        for email in sorted(_xray_counts):
+            counts = _xray_counts[email]
+            ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            kept = ranked[:DEST_TOP]
+            other = sum(value for _, value in ranked[DEST_TOP:]) + _xray_overflow.get(email, 0)
+            for host, value in kept:
+                lines.append(_sample("xray_proxy_connections_total",
+                                     (("email", email), ("dest_domain", host), ("instance", instance)), value))
+            if other:
+                lines.append(_sample("xray_proxy_connections_total",
+                                     (("email", email), ("dest_domain", "other"), ("instance", instance)), other))
+
+        ranked = sorted(_haproxy_rows.items(), key=lambda item: (-item[1][0], item[0]))
+        kept = ranked[:SRC_TOP]
+        other_bytes = sum(row[0] for _, row in ranked[SRC_TOP:])
+        other_sessions = sum(row[1] for _, row in ranked[SRC_TOP:])
+        for (src, backend), (byt, sessions) in kept:
+            lines.append(_sample("haproxy_tlsin_bytes_total",
+                                 (("src_ip", src), ("backend", backend), ("instance", instance)), byt))
+            lines.append(_sample("haproxy_tlsin_sessions_total",
+                                 (("src_ip", src), ("backend", backend), ("instance", instance)), sessions))
+        if other_bytes or other_sessions:
+            lines.append(_sample("haproxy_tlsin_bytes_total",
+                                 (("src_ip", "other"), ("backend", "other"), ("instance", instance)), other_bytes))
+            lines.append(_sample("haproxy_tlsin_sessions_total",
+                                 (("src_ip", "other"), ("backend", "other"), ("instance", instance)), other_sessions))
+
+        if not _proxy_rows:
+            _pinned_src.clear()
+            _pinned_sni.clear()
+        src_totals = {}
+        sni_totals = {}
+        for (_service, _email, src, sni), byt in _proxy_rows.items():
+            src_totals[src] = src_totals.get(src, 0) + byt
+            sni_totals[sni] = sni_totals.get(sni, 0) + byt
+        keep_src = _select_monotonic_top(src_totals, _pinned_src, SRC_TOP)
+        keep_sni = _select_monotonic_top(sni_totals, _pinned_sni, SNI_TOP)
+        folded = {}
+        for (service, email, src, sni), byt in _proxy_rows.items():
+            key = (service, email, src if src in keep_src else "other", sni if sni in keep_sni else "other")
+            folded[key] = folded.get(key, 0) + byt
+        if _proxy_overflow:
+            key = ("other", "unknown", "other", "other")
+            folded[key] = folded.get(key, 0) + _proxy_overflow
+        for service, email, src, sni in sorted(folded):
+            lines.append(_sample("wander_proxy_bytes_total",
+                                 (("service", service), ("email", email), ("src_ip", src), ("sni", sni), ("instance", instance)),
+                                 folded[(service, email, src, sni)]))
+
+        if not _proxy_dst_rows:
+            _pinned_dst.clear()
+            _pinned_dst_src.clear()
+        dst_totals = {}
+        dst_src_totals = {}
+        for (_email, src, dst), byt in _proxy_dst_rows.items():
+            dst_totals[dst] = dst_totals.get(dst, 0) + byt
+            dst_src_totals[src] = dst_src_totals.get(src, 0) + byt
+        keep_dst = _select_monotonic_top(dst_totals, _pinned_dst, DST_TOP)
+        keep_dst_src = _select_monotonic_top(dst_src_totals, _pinned_dst_src, SRC_TOP)
+        folded_dst = {}
+        for (email, src, dst), byt in _proxy_dst_rows.items():
+            key = (email, src if src in keep_dst_src else "other", dst if dst in keep_dst else "other")
+            folded_dst[key] = folded_dst.get(key, 0) + byt
+        if _proxy_dst_overflow:
+            key = ("unknown", "other", "other")
+            folded_dst[key] = folded_dst.get(key, 0) + _proxy_dst_overflow
+        for email, src, dst in sorted(folded_dst):
+            lines.append(_sample("wander_proxy_dst_bytes_total",
+                                 (("service", "xray"), ("email", email), ("src_ip", src), ("dst", dst), ("instance", instance)),
+                                 folded_dst[(email, src, dst)]))
+        return "\n".join(lines) + "\n"
+
+
+class MetricsHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self) -> None:
+        if self.path == HEALTH_PATH:
+            body = b"ok\n"
+        elif self.path == "/metrics":
+            body = exposition().encode("utf-8")
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args) -> None:
+        pass
+
+
+class SyslogHandler(BaseRequestHandler):
+    def handle(self) -> None:
+        line = syslog_line(self.request[0])
+        if line is None:
+            return
+        session = parse_tlsin_session(line)
+        if session is None:
+            return
+        with _lock:
+            record_tlsin(session, time.time())
+
+
+def main() -> None:
+    httpd = ThreadingHTTPServer((BIND_HOST, METRICS_PORT), MetricsHandler)
+    udp = ThreadingUDPServer((BIND_HOST, SYSLOG_PORT), SyslogHandler)
+    threading.Thread(target=udp.serve_forever, daemon=True).start()
+    threading.Thread(target=correlation_loop, daemon=True).start()
+    print(f"proxy-traffic: metrics=http://{BIND_HOST}:{METRICS_PORT} syslog=udp:{SYSLOG_PORT} instance={INSTANCE}", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -124,6 +124,7 @@ func TestEvaluateDriftAndVerifyBaseChecks(t *testing.T) {
 	}
 	baseB, monB := bundles[0], bundles[1]
 
+	swappiness15 := 15
 	cleanSnap := &hostSnapshot{
 		ManifestExists: true,
 		ManifestMode:   "0600",
@@ -145,6 +146,7 @@ func TestEvaluateDriftAndVerifyBaseChecks(t *testing.T) {
 			RemoteFWDir + "/wander-fw.nft": baseB.FileHashes["wander-fw.nft"],
 			RemoteJournalConf:              baseB.FileHashes["journald-limit.conf"],
 			RemoteLogrotate:                baseB.FileHashes["logrotate-wander"],
+			RemoteSwapSysctl:               baseB.FileHashes["99-wander-swap.conf"],
 		},
 		NFTTableExists:    true,
 		NFTRuleset:        "table inet wander_fw {\n  chain input {\n    tcp dport 22 accept\n    tcp dport { 80, 443 } accept\n  }\n}\n",
@@ -155,6 +157,12 @@ func TestEvaluateDriftAndVerifyBaseChecks(t *testing.T) {
 		FWServiceEnabled:  true,
 		FWServiceActive:   true,
 		WatchdogActive:    false,
+		MemTotalKB:        1024 * 1024, // 1 GiB RAM
+		SwapTotalKB:       2048 * 1024, // 2 GiB Swap (2x RAM)
+		SwapSwappiness:    &swappiness15,
+		SwapSysctlConfOK:  true,
+		SwapFstabPresent:  true,
+		SwapFileMode:      "0600",
 		RunningContainers: []string{"wander-mon-caddy", "wander-mon-dashboard", "wander-mon-gate", "wander-mon-node-exporter", "wander-mon-traffic-exporter", "wander-mon-vm"},
 	}
 	for _, f := range monB.Files {
@@ -193,5 +201,38 @@ func TestEvaluateDriftAndVerifyBaseChecks(t *testing.T) {
 	liveRep, err := DriftAudit(context.Background(), stub, node, bundles, node.Modules)
 	if err != nil || liveRep.Drifted {
 		t.Fatalf("DriftAudit stub: err=%v rep=%+v", err, liveRep)
+	}
+
+	// Swap drift cases: undersized swap & conflicting /etc/sysctl.conf on a non-container host.
+	lowSwapSnap := *cleanSnap
+	lowSwapSnap.SwapTotalKB = 256 * 1024 // 256 MiB << 2048 MiB target
+	lowSwapSnap.SwapSysctlConfOK = false
+	lowSwapRep := EvaluateDrift(node, []*render.ModuleBundle{baseB}, node.Modules, &lowSwapSnap)
+	if !lowSwapRep.Drifted {
+		t.Fatal("expected drift when swap is undersized and sysctl.conf conflicts")
+	}
+	foundSwapCheckFail := false
+	for _, c := range EvaluateBaseChecks(node, baseB, node.Modules, &lowSwapSnap) {
+		if c.Name == "base_swap" && !c.OK {
+			foundSwapCheckFail = true
+		}
+	}
+	if !foundSwapCheckFail {
+		t.Fatal("expected base_swap verify check to fail on undersized swap")
+	}
+
+	// Container mode: zero active swap is tolerated when sysctl + fstab are persisted.
+	containerSnap := *cleanSnap
+	containerSnap.IsContainer = true
+	containerSnap.SwapTotalKB = 0
+	containerSnap.SwapFileMode = ""
+	containerRep := EvaluateDrift(node, []*render.ModuleBundle{baseB}, node.Modules, &containerSnap)
+	if containerRep.Drifted {
+		t.Fatalf("expected zero drift in container mode with sysctl+fstab persisted, got: %+v", containerRep.Items)
+	}
+	for _, c := range EvaluateBaseChecks(node, baseB, node.Modules, &containerSnap) {
+		if !c.OK {
+			t.Fatalf("expected base check %s OK in container mode, got detail=%q", c.Name, c.Detail)
+		}
 	}
 }

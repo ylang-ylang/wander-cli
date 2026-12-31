@@ -69,6 +69,225 @@ if systemctl is-active --quiet systemd-journald 2>/dev/null; then
   systemctl restart systemd-journald || true
   journalctl --vacuum-size="{{.JournalMaxUse}}" >/dev/null 2>&1 || true
 fi
+{{- if .SwapEnabled}}
+
+# 4b. Auto-swap provisioning (default 2x host physical RAM + vm.swappiness={{.SwapSwappiness}})
+SWAP_PATH="{{.SwapPath}}"
+SWAP_MULTIPLIER="{{.SwapMultiplier}}"
+SWAP_SIZE_MB="{{.SwapSizeMB}}"
+SWAP_SWAPPINESS="{{.SwapSwappiness}}"
+
+mkdir -p /etc/sysctl.d
+install -m 0644 "${WANDER_BASE_DIR}/99-wander-swap.conf" /etc/sysctl.d/99-wander-swap.conf
+
+# Neutralize any uncommented vm.swappiness overrides in /etc/sysctl.conf (procps loads
+# /etc/sysctl.conf after /etc/sysctl.d/*.conf on several Linux distributions).
+if [ -f /etc/sysctl.conf ]; then
+  python3 - /etc/sysctl.conf <<'PYEOF'
+import os, re, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = f.readlines()
+changed = False
+out = []
+pat = re.compile(r"^\s*vm\.swappiness\s*=")
+for line in lines:
+    if pat.match(line):
+        out.append("# overridden by /etc/sysctl.d/99-wander-swap.conf: " + line)
+        changed = True
+    else:
+        out.append(line)
+if changed:
+    tmp = path + ".wander.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(out)
+    os.replace(tmp, path)
+PYEOF
+fi
+
+ensure_swap_fstab() {
+  local sp="$1"
+  python3 - "$sp" <<'PYEOF'
+import os, sys
+swap_path = sys.argv[1]
+fstab = "/etc/fstab"
+lines = []
+if os.path.exists(fstab):
+    with open(fstab, "r", encoding="utf-8", errors="ignore") as f:
+        lines = f.readlines()
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    parts = stripped.split()
+    if len(parts) >= 3 and parts[0] == swap_path and parts[2] == "swap":
+        sys.exit(0)
+if lines and not lines[-1].endswith("\n"):
+    lines[-1] += "\n"
+lines.append(f"{swap_path} none swap sw 0 0\n")
+tmp = fstab + ".wander.tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(lines)
+os.chmod(tmp, 0o644)
+os.replace(tmp, fstab)
+PYEOF
+}
+
+read -r MEM_TOTAL_KB SWAP_TOTAL_KB MEM_AVAIL_KB SWAP_FREE_KB < <(python3 - <<'PYEOF'
+info = {}
+with open("/proc/meminfo", "r", encoding="utf-8") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) >= 2:
+            info[parts[0].rstrip(":")] = int(parts[1])
+print(
+    info.get("MemTotal", 0),
+    info.get("SwapTotal", 0),
+    info.get("MemAvailable", info.get("MemFree", 0)),
+    info.get("SwapFree", 0),
+)
+PYEOF
+)
+
+if [ "${SWAP_SIZE_MB}" -gt 0 ]; then
+  TARGET_SWAP_MB="${SWAP_SIZE_MB}"
+else
+  TARGET_SWAP_MB="$(python3 - "${MEM_TOTAL_KB}" "${SWAP_MULTIPLIER}" <<'PYEOF'
+import math, sys
+mem_kb = int(sys.argv[1])
+mult = float(sys.argv[2])
+mb = int(math.ceil((mem_kb / 1024.0) * mult))
+print(max(64, mb))
+PYEOF
+)"
+fi
+ACTIVE_SWAP_MB=$(( (SWAP_TOTAL_KB + 1023) / 1024 ))
+SWAP_USED_KB=$(( SWAP_TOTAL_KB > SWAP_FREE_KB ? SWAP_TOTAL_KB - SWAP_FREE_KB : 0 ))
+TOLERANCE_MB=$(( TARGET_SWAP_MB / 20 ))
+if [ "${TOLERANCE_MB}" -lt 16 ]; then
+  TOLERANCE_MB=16
+fi
+
+IS_CONTAINER="0"
+CONTAINER_VIRT=""
+if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
+  IS_CONTAINER="1"
+  CONTAINER_VIRT="docker"
+elif command -v systemd-detect-virt >/dev/null 2>&1; then
+  if CONTAINER_VIRT="$(systemd-detect-virt --container 2>/dev/null)"; then
+    IS_CONTAINER="1"
+  else
+    CONTAINER_VIRT=""
+  fi
+fi
+
+SWAP_DIR="$(dirname "${SWAP_PATH}")"
+mkdir -p "${SWAP_DIR}"
+FS_TYPE="$(stat -f -c %T "${SWAP_DIR}" 2>/dev/null || echo unknown)"
+
+if [ "${IS_CONTAINER}" = "1" ] || [ "${FS_TYPE}" = "overlayfs" ] || [ "${FS_TYPE}" = "tmpfs" ]; then
+  ensure_swap_fstab "${SWAP_PATH}"
+  echo "[base] container/unsupported-fs (${CONTAINER_VIRT:-$FS_TYPE}) detected; persisted /etc/sysctl.d/99-wander-swap.conf (vm.swappiness=${SWAP_SWAPPINESS}) and /etc/fstab (target=${TARGET_SWAP_MB} MiB); skipping swapfile allocation/swapon"
+  echo "WANDER_SWAP_STATUS=skipped_container"
+else
+  sysctl -w "vm.swappiness=${SWAP_SWAPPINESS}" >/dev/null 2>&1 || echo "[base] warning: sysctl -w vm.swappiness=${SWAP_SWAPPINESS} failed (persisted in /etc/sysctl.d/99-wander-swap.conf)"
+  SWAP_PATH_ACTIVE="0"
+  if awk -v p="${SWAP_PATH}" 'NR>1 && $1==p {found=1} END{exit(found?0:1)}' /proc/swaps 2>/dev/null; then
+    SWAP_PATH_ACTIVE="1"
+  fi
+
+  if [ "${ACTIVE_SWAP_MB}" -ge $(( TARGET_SWAP_MB - TOLERANCE_MB )) ]; then
+    echo "[base] swap already sufficient (${ACTIVE_SWAP_MB} MiB active >= ${TARGET_SWAP_MB} MiB target); skipping creation"
+    if [ "${SWAP_PATH_ACTIVE}" = "1" ] || [ -f "${SWAP_PATH}" ]; then
+      ensure_swap_fstab "${SWAP_PATH}"
+    fi
+    echo "WANDER_SWAP_STATUS=active"
+  else
+    CAN_ALLOC="1"
+    EXISTING_MB="0"
+    if [ -f "${SWAP_PATH}" ]; then
+      EXISTING_MB="$(python3 -c 'import os,sys; print(os.path.getsize(sys.argv[1]) // (1024*1024))' "${SWAP_PATH}" 2>/dev/null || echo 0)"
+    fi
+    if [ "${SWAP_PATH_ACTIVE}" = "1" ]; then
+      if [ "${SWAP_USED_KB}" -ge "${MEM_AVAIL_KB}" ]; then
+        echo "[base] warning: ${SWAP_PATH} is active (${ACTIVE_SWAP_MB} MiB < ${TARGET_SWAP_MB} MiB) but SwapUsed (${SWAP_USED_KB} KiB) >= MemAvailable (${MEM_AVAIL_KB} KiB); skipping live resize to avoid OOM"
+        ensure_swap_fstab "${SWAP_PATH}"
+        CAN_ALLOC="0"
+        echo "WANDER_SWAP_STATUS=active_undersized"
+      fi
+    fi
+
+    if [ "${CAN_ALLOC}" = "1" ]; then
+      read -r TOTAL_FS_MB AVAIL_FS_MB < <(df -Pm "${SWAP_DIR}" | awk 'NR==2 {print $2, $4}')
+      EFFECTIVE_AVAIL_MB=$(( AVAIL_FS_MB + EXISTING_MB ))
+      HEADROOM_MB=$(( TOTAL_FS_MB / 10 ))
+      if [ "${HEADROOM_MB}" -lt 1024 ]; then
+        HEADROOM_MB=1024
+      elif [ "${HEADROOM_MB}" -gt 2048 ]; then
+        HEADROOM_MB=2048
+      fi
+      MAX_SAFE_MB=$(( EFFECTIVE_AVAIL_MB - HEADROOM_MB ))
+      ALLOC_MB="${TARGET_SWAP_MB}"
+
+      if [ "${ALLOC_MB}" -gt "${MAX_SAFE_MB}" ]; then
+        if [ "${SWAP_SIZE_MB}" -gt 0 ] || [ "${MAX_SAFE_MB}" -lt 256 ]; then
+          echo "FAIL: insufficient free disk space on ${SWAP_DIR} (avail=${EFFECTIVE_AVAIL_MB} MiB, headroom=${HEADROOM_MB} MiB, max_safe=${MAX_SAFE_MB} MiB, target=${ALLOC_MB} MiB)" >&2
+          exit 1
+        fi
+        echo "[base] warning: capping auto-swap from ${ALLOC_MB} MiB to ${MAX_SAFE_MB} MiB to preserve ${HEADROOM_MB} MiB free disk headroom"
+        ALLOC_MB="${MAX_SAFE_MB}"
+      fi
+
+      if [ "${SWAP_PATH_ACTIVE}" = "1" ]; then
+        echo "[base] resizing ${SWAP_PATH} (${ACTIVE_SWAP_MB} MiB -> ${ALLOC_MB} MiB)..."
+        swapoff "${SWAP_PATH}"
+      fi
+      rm -f "${SWAP_PATH}"
+      touch "${SWAP_PATH}"
+      chmod 0600 "${SWAP_PATH}"
+      if [ "${FS_TYPE}" = "btrfs" ] && command -v chattr >/dev/null 2>&1; then
+        chattr +C "${SWAP_PATH}" 2>/dev/null || true
+      fi
+      USED_FALLOCATE="0"
+      if fallocate -l "${ALLOC_MB}M" "${SWAP_PATH}" 2>/dev/null; then
+        USED_FALLOCATE="1"
+      else
+        dd if=/dev/zero of="${SWAP_PATH}" bs=1M count="${ALLOC_MB}" status=none
+      fi
+      chmod 0600 "${SWAP_PATH}"
+      mkswap "${SWAP_PATH}" >/dev/null
+      if SWAPON_ERR="$(swapon "${SWAP_PATH}" 2>&1)"; then
+        ensure_swap_fstab "${SWAP_PATH}"
+        echo "[base] swap enabled: ${SWAP_PATH} (${ALLOC_MB} MiB, vm.swappiness=${SWAP_SWAPPINESS})"
+        echo "WANDER_SWAP_STATUS=active"
+      elif [ "${USED_FALLOCATE}" = "1" ] && echo "${SWAPON_ERR}" | grep -qiE "holes|invalid argument"; then
+        rm -f "${SWAP_PATH}"
+        dd if=/dev/zero of="${SWAP_PATH}" bs=1M count="${ALLOC_MB}" status=none
+        chmod 0600 "${SWAP_PATH}"
+        mkswap "${SWAP_PATH}" >/dev/null
+        if SWAPON_ERR="$(swapon "${SWAP_PATH}" 2>&1)"; then
+          ensure_swap_fstab "${SWAP_PATH}"
+          echo "[base] swap enabled via dd fallback: ${SWAP_PATH} (${ALLOC_MB} MiB, vm.swappiness=${SWAP_SWAPPINESS})"
+          echo "WANDER_SWAP_STATUS=active"
+        else
+          rm -f "${SWAP_PATH}"
+          ensure_swap_fstab "${SWAP_PATH}"
+          echo "[base] warning: swapon ${SWAP_PATH} failed (${SWAPON_ERR}); removed unused swapfile, sysctl and fstab persisted"
+          echo "WANDER_SWAP_STATUS=unsupported"
+        fi
+      else
+        rm -f "${SWAP_PATH}"
+        ensure_swap_fstab "${SWAP_PATH}"
+        echo "[base] warning: swapon ${SWAP_PATH} failed (${SWAPON_ERR}); removed unused swapfile, sysctl and fstab persisted"
+        echo "WANDER_SWAP_STATUS=unsupported"
+      fi
+    fi
+  fi
+fi
+{{- else}}
+echo "[base] swap.enabled=false; skipping swap setup"
+echo "WANDER_SWAP_STATUS=disabled"
+{{- end}}
 {{- if .FirewallEnabled}}
 
 # 5. Independent host firewall (table inet wander_fw + DOCKER-USER DROP)

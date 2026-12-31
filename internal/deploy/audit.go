@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -61,6 +62,13 @@ type hostSnapshot struct {
 	CrowdSecHealthOK   bool                       `json:"crowdsec_health_ok"`
 	CrowdSecVarLogBind bool                       `json:"crowdsec_var_log_bind"`
 	HostCrowdSecActive bool                       `json:"host_crowdsec_active"`
+	MemTotalKB         int64                      `json:"mem_total_kb"`
+	SwapTotalKB        int64                      `json:"swap_total_kb"`
+	SwapSwappiness     *int                       `json:"swap_swappiness,omitempty"`
+	SwapSysctlConfOK   bool                       `json:"swap_sysctl_conf_ok"`
+	SwapFstabPresent   bool                       `json:"swap_fstab_present"`
+	SwapFileMode       string                     `json:"swap_file_mode"`
+	IsContainer        bool                       `json:"is_container"`
 }
 
 type manifestModSnap struct {
@@ -76,6 +84,8 @@ type inspectSpec struct {
 	DirsToCheck      []string `json:"dirs_to_check"`
 	HAProxyMgmtPort  int      `json:"haproxy_mgmt_port"`
 	CrowdSecLAPIPort int      `json:"crowdsec_lapi_port"`
+	SwapEnabled      bool     `json:"swap_enabled"`
+	SwapPath         string   `json:"swap_path"`
 }
 
 const remoteReadOnlyAuditScriptTmpl = `python3 - %s <<'PYEOF'
@@ -140,6 +150,13 @@ snap = {
     "crowdsec_health_ok": False,
     "crowdsec_var_log_bind": False,
     "host_crowdsec_active": False,
+    "mem_total_kb": 0,
+    "swap_total_kb": 0,
+    "swap_swappiness": None,
+    "swap_sysctl_conf_ok": True,
+    "swap_fstab_present": False,
+    "swap_file_mode": "",
+    "is_container": False,
 }
 
 manifest_path = "/opt/wander/state/manifest.json"
@@ -238,6 +255,61 @@ if "base" in mods:
                 orphans.add(cname)
     snap["orphan_containers"] = sorted(orphans)
 
+    if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
+        snap["is_container"] = True
+    else:
+        rc_v, _, _ = run_cmd(["systemd-detect-virt", "--container"])
+        if rc_v == 0:
+            snap["is_container"] = True
+
+    if os.path.exists("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        k = parts[0].rstrip(":")
+                        if k == "MemTotal":
+                            snap["mem_total_kb"] = int(parts[1])
+                        elif k == "SwapTotal":
+                            snap["swap_total_kb"] = int(parts[1])
+        except Exception:
+            pass
+
+    if os.path.exists("/proc/sys/vm/swappiness"):
+        try:
+            with open("/proc/sys/vm/swappiness", "r", encoding="utf-8") as f:
+                snap["swap_swappiness"] = int(f.read().strip())
+        except Exception:
+            pass
+
+    if os.path.exists("/etc/sysctl.conf"):
+        try:
+            with open("/etc/sysctl.conf", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if s and not s.startswith("#") and s.startswith("vm.swappiness"):
+                        snap["swap_sysctl_conf_ok"] = False
+                        break
+        except OSError:
+            pass
+
+    swap_path = spec.get("swap_path") or "/swapfile"
+    snap["swap_file_mode"] = file_mode(swap_path)
+    if os.path.exists("/etc/fstab"):
+        try:
+            with open("/etc/fstab", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 3 and parts[0] == swap_path and parts[2] == "swap":
+                        snap["swap_fstab_present"] = True
+                        break
+        except OSError:
+            pass
+
 if "ingress" in mods:
     mgmt_port = int(spec.get("haproxy_mgmt_port") or 8404)
     snap["haproxy_ping_ok"] = http_ok(f"http://127.0.0.1:{mgmt_port}/ping")
@@ -304,6 +376,11 @@ func buildInspectSpec(node *config.NodeConfig, bundles []*render.ModuleBundle, p
 				RemoteJournalConf,
 				RemoteLogrotate,
 			)
+			if baseCfg.Swap != nil && (baseCfg.Swap.Enabled == nil || *baseCfg.Swap.Enabled) {
+				spec.SwapEnabled = true
+				spec.SwapPath = baseCfg.Swap.Path
+				spec.FilesToCheck = append(spec.FilesToCheck, RemoteSwapSysctl)
+			}
 		case module.Ingress:
 			spec.DirsToCheck = append(spec.DirsToCheck, RemoteIngressDir)
 			for _, f := range mb.Files {
@@ -405,6 +482,7 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 	baseCfg := node.EffectiveBaseConfig()
 	fwEnabled := baseCfg.FirewallEnabled == nil || *baseCfg.FirewallEnabled
 	cleanupOrphans := baseCfg.CleanupOrphans == nil || *baseCfg.CleanupOrphans
+	swapEnabled, swapTargetMB, swapSwappiness, swapPath := effectiveSwapParams(baseCfg)
 	tcpPorts, udpPorts := node.AggregateFirewallPorts(portContextModules)
 	inCfg := node.EffectiveIngressConfig(portContextModules)
 	secCfg := node.EffectiveSecurityConfig()
@@ -461,6 +539,34 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 			}
 			if cleanupOrphans && len(snap.OrphanContainers) > 0 {
 				addDrift(module.Base, "orphan_containers", "none", strings.Join(snap.OrphanContainers, ", "))
+			}
+			if swapEnabled {
+				if snap.FileHashes[RemoteSwapSysctl] != mb.FileHashes["99-wander-swap.conf"] {
+					addDrift(module.Base, RemoteSwapSysctl, shortHash(mb.FileHashes["99-wander-swap.conf"]), shortHash(snap.FileHashes[RemoteSwapSysctl]))
+				}
+				if !snap.SwapSysctlConfOK {
+					addDrift(module.Base, "/etc/sysctl.conf", "no active vm.swappiness override", "contains active vm.swappiness")
+				}
+				needFstab := snap.IsContainer || snap.SwapFileMode != "" || snap.SwapTotalKB == 0
+				if needFstab && !snap.SwapFstabPresent {
+					addDrift(module.Base, "/etc/fstab", swapPath+" swap entry", "missing")
+				}
+				if !snap.IsContainer {
+					if snap.SwapFileMode != "" && snap.SwapFileMode != "0600" {
+						addDrift(module.Base, swapPath+" mode", "0600", snap.SwapFileMode)
+					}
+					if snap.SwapSwappiness != nil && *snap.SwapSwappiness != swapSwappiness {
+						addDrift(module.Base, "vm.swappiness", strconv.Itoa(swapSwappiness), strconv.Itoa(*snap.SwapSwappiness))
+					}
+					targetMB := swapTargetMB(snap.MemTotalKB)
+					if targetMB > 0 {
+						activeMB := (snap.SwapTotalKB + 1023) / 1024
+						tol := max(int64(16), targetMB/20)
+						if activeMB < targetMB-tol {
+							addDrift(module.Base, "swap_total", fmt.Sprintf(">= %d MiB", targetMB), fmt.Sprintf("%d MiB", activeMB))
+						}
+					}
+				}
 			}
 			if fwEnabled {
 				if snap.DirModes[RemoteFWDir] != "0700" {
@@ -570,6 +676,9 @@ func EvaluateDrift(node *config.NodeConfig, bundles []*render.ModuleBundle, port
 			}
 			if node.EffectiveReverseProxy(portContextModules) == config.ReverseProxyCaddy {
 				expectedContainers = append(expectedContainers, "wander-mon-caddy")
+			}
+			if module.Contains(portContextModules, module.Proxy) || module.Contains(portContextModules, module.Ingress) {
+				expectedContainers = append(expectedContainers, "wander-mon-proxy-traffic")
 			}
 			checkContainers(module.Monitor, expectedContainers)
 		}
@@ -698,6 +807,50 @@ func EvaluateHostModuleChecks(node *config.NodeConfig, bundles []*render.ModuleB
 				add("base_orphans", false, "orphan containers present: "+strings.Join(snap.OrphanContainers, ", "))
 			}
 
+			swapEnabled, swapTargetMB, swapSwappiness, swapPath := effectiveSwapParams(baseCfg)
+			if !swapEnabled {
+				add("base_swap", true, "swap disabled by config")
+			} else {
+				var swapErrs []string
+				if snap.FileHashes[RemoteSwapSysctl] != mb.FileHashes["99-wander-swap.conf"] {
+					swapErrs = append(swapErrs, RemoteSwapSysctl+" hash mismatch")
+				}
+				if !snap.SwapSysctlConfOK {
+					swapErrs = append(swapErrs, "/etc/sysctl.conf has conflicting vm.swappiness")
+				}
+				needFstab := snap.IsContainer || snap.SwapFileMode != "" || snap.SwapTotalKB == 0
+				if needFstab && !snap.SwapFstabPresent {
+					swapErrs = append(swapErrs, "/etc/fstab missing "+swapPath)
+				}
+				if snap.IsContainer {
+					if len(swapErrs) == 0 {
+						add("base_swap", true, fmt.Sprintf("container mode: %s (vm.swappiness=%d) + /etc/fstab persisted; live swapon skipped", RemoteSwapSysctl, swapSwappiness))
+					} else {
+						add("base_swap", false, strings.Join(swapErrs, "; "))
+					}
+				} else {
+					if snap.SwapFileMode != "" && snap.SwapFileMode != "0600" {
+						swapErrs = append(swapErrs, fmt.Sprintf("%s mode=%s (want 0600)", swapPath, snap.SwapFileMode))
+					}
+					if snap.SwapSwappiness != nil && *snap.SwapSwappiness != swapSwappiness {
+						swapErrs = append(swapErrs, fmt.Sprintf("live vm.swappiness=%d (want %d)", *snap.SwapSwappiness, swapSwappiness))
+					}
+					targetMB := swapTargetMB(snap.MemTotalKB)
+					activeMB := (snap.SwapTotalKB + 1023) / 1024
+					if targetMB > 0 {
+						tol := max(int64(16), targetMB/20)
+						if activeMB < targetMB-tol {
+							swapErrs = append(swapErrs, fmt.Sprintf("active swap %d MiB < target %d MiB", activeMB, targetMB))
+						}
+					}
+					if len(swapErrs) == 0 {
+						add("base_swap", true, fmt.Sprintf("swap active (%d MiB, vm.swappiness=%d, sysctl+fstab persisted)", activeMB, swapSwappiness))
+					} else {
+						add("base_swap", false, strings.Join(swapErrs, "; "))
+					}
+				}
+			}
+
 			mSnap, hasMod := snap.ManifestModules[module.Base]
 			if snap.ManifestExists && hasMod && mSnap.Fingerprint == mb.Fingerprint {
 				add("base_manifest", true, "fingerprint "+shortHash(mb.Fingerprint)+" matches")
@@ -792,6 +945,45 @@ func matchesServiceName(tok string, port int) bool {
 	default:
 		return false
 	}
+}
+
+func effectiveSwapParams(baseCfg config.BaseModuleConfig) (enabled bool, targetMB func(memTotalKB int64) int64, swappiness int, swapPath string) {
+	enabled = true
+	mult := config.DefaultSwapMultiplier
+	sizeMB := 0
+	swappiness = config.DefaultSwapSwappiness
+	swapPath = config.DefaultSwapPath
+	if baseCfg.Swap != nil {
+		if baseCfg.Swap.Enabled != nil {
+			enabled = *baseCfg.Swap.Enabled
+		}
+		if baseCfg.Swap.Multiplier > 0 {
+			mult = baseCfg.Swap.Multiplier
+		}
+		if baseCfg.Swap.SizeMB > 0 {
+			sizeMB = baseCfg.Swap.SizeMB
+		}
+		if baseCfg.Swap.Swappiness != nil {
+			swappiness = *baseCfg.Swap.Swappiness
+		}
+		if strings.TrimSpace(baseCfg.Swap.Path) != "" {
+			swapPath = strings.TrimSpace(baseCfg.Swap.Path)
+		}
+	}
+	targetMB = func(memTotalKB int64) int64 {
+		if sizeMB > 0 {
+			return int64(sizeMB)
+		}
+		if memTotalKB <= 0 {
+			return 0
+		}
+		mb := int64(math.Ceil((float64(memTotalKB) / 1024.0) * mult))
+		if mb < 64 {
+			return 64
+		}
+		return mb
+	}
+	return enabled, targetMB, swappiness, swapPath
 }
 
 func shortHash(h string) string {

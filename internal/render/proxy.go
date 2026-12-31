@@ -26,6 +26,7 @@ func RenderProxyModule(cfg *config.Config, configDir, nodeName string, enabledMo
 	}
 
 	hasIngress := module.Contains(enabledModules, module.Ingress)
+	hasMonitor := module.Contains(enabledModules, module.Monitor)
 	proxyCfg := node.EffectiveProxyConfig(nodeName, cfg.BaseDomain, enabledModules)
 	inCfg := node.EffectiveIngressConfig(enabledModules)
 	frpsPort := config.DefaultFRPSPort
@@ -63,6 +64,27 @@ func RenderProxyModule(cfg *config.Config, configDir, nodeName string, enabledMo
 		"flow":  "xtls-rprx-vision",
 	})
 
+	streamSettings := map[string]any{
+		"network":  "tcp",
+		"security": "reality",
+		"realitySettings": map[string]any{
+			"show":         false,
+			"dest":         proxyCfg.Dest,
+			"xver":         0,
+			"minClientVer": proxyCfg.MinClientVer,
+			"serverNames":  []string{proxyCfg.ServerName},
+			"privateKey":   pSec.RealityPrivateKey,
+			"shortIds":     []string{"", pSec.RealityShortID},
+		},
+	}
+	if hasIngress && hasMonitor {
+		// Accept HAProxy PROXY protocol v2 so Xray access.log records the real
+		// client (src_ip, src_port) for symmetric proxy-traffic dual-log correlation.
+		streamSettings["sockopt"] = map[string]any{
+			"acceptProxyProtocol": true,
+		}
+	}
+
 	xrayCfgObj := map[string]any{
 		"log": map[string]any{
 			"loglevel": "warning",
@@ -79,19 +101,7 @@ func RenderProxyModule(cfg *config.Config, configDir, nodeName string, enabledMo
 					"clients":    clients,
 					"decryption": "none",
 				},
-				"streamSettings": map[string]any{
-					"network":  "tcp",
-					"security": "reality",
-					"realitySettings": map[string]any{
-						"show":         false,
-						"dest":         proxyCfg.Dest,
-						"xver":         0,
-						"minClientVer": proxyCfg.MinClientVer,
-						"serverNames":  []string{proxyCfg.ServerName},
-						"privateKey":   pSec.RealityPrivateKey,
-						"shortIds":     []string{"", pSec.RealityShortID},
-					},
-				},
+				"streamSettings": streamSettings,
 			},
 		},
 		"outbounds": []map[string]any{

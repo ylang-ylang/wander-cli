@@ -92,6 +92,33 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+{{- if .EnableProxyTraffic}}
+
+  proxy-traffic:
+    image: python:3.12-alpine
+    container_name: wander-mon-proxy-traffic
+    command: ["python3", "/app/exporter.py"]
+    user: "0:0"
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./proxy-traffic-exporter.py:/app/exporter.py:ro
+      - /opt/wander/proxy/logs:/var/log/xray:ro
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:{{.ProxyTrafficMetricsPort}}/healthz', timeout=5)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+{{- end}}
 
   vm-gate:
     image: python:3.12-alpine

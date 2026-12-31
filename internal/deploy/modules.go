@@ -31,6 +31,7 @@ const (
 	RemoteFWService    = "/etc/systemd/system/wander-fw.service"
 	RemoteJournalConf  = "/etc/systemd/journald.conf.d/wander-limit.conf"
 	RemoteLogrotate    = "/etc/logrotate.d/wander"
+	RemoteSwapSysctl   = "/etc/sysctl.d/99-wander-swap.conf"
 	RemoteEndlesshRot  = "/etc/logrotate.d/wander-endlessh"
 )
 
@@ -54,6 +55,7 @@ type ModuleUpResult struct {
 	DryRun             bool                `json:"dry_run"`
 	ConfirmFW          bool                `json:"confirm_fw"`
 	FirewallStatus     string              `json:"firewall_status,omitempty"`
+	SwapStatus         string              `json:"swap_status,omitempty"`
 	ModuleFiles        map[string][]string `json:"module_files"`
 	ModuleFingerprints map[string]string   `json:"module_fingerprints"`
 	RemoteLogPath      string              `json:"remote_log_path,omitempty"`
@@ -113,6 +115,7 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 	}
 
 	useCaddy := false
+	useProxyTraffic := false
 	modNames := make([]string, 0, len(bundles))
 
 	for _, mb := range bundles {
@@ -120,6 +123,9 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 		for _, f := range mb.Files {
 			if mb.Module == module.Monitor && f.Name == "Caddyfile" {
 				useCaddy = true
+			}
+			if mb.Module == module.Monitor && f.Name == "proxy-traffic-exporter.py" {
+				useProxyTraffic = true
 			}
 			if err := writeEntry(path.Join(mb.Module, f.Name), int64(f.Mode.Perm()), f.Content); err != nil {
 				return nil, err
@@ -139,7 +145,7 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 		}
 	}
 
-	runScript := buildRemoteRunScript(nodeName, runID, unitName, modNames, useCaddy, confirmFW)
+	runScript := buildRemoteRunScript(nodeName, runID, unitName, modNames, useCaddy, useProxyTraffic, confirmFW)
 	if err := writeEntry("run.sh", 0o700, []byte(runScript)); err != nil {
 		return nil, err
 	}
@@ -150,7 +156,7 @@ func BuildModuleDeployTar(nodeName, runID, unitName string, bundles []*render.Mo
 	return buf.Bytes(), nil
 }
 
-func buildRemoteRunScript(nodeName, runID, unitName string, modNames []string, useCaddy, confirmFW bool) string {
+func buildRemoteRunScript(nodeName, runID, unitName string, modNames []string, useCaddy, useProxyTraffic, confirmFW bool) string {
 	confirmFlag := "0"
 	if confirmFW {
 		confirmFlag = "1"
@@ -158,6 +164,10 @@ func buildRemoteRunScript(nodeName, runID, unitName string, modNames []string, u
 	caddyCleanup := ""
 	if !useCaddy {
 		caddyCleanup = fmt.Sprintf("  rm -f %s/Caddyfile\n", RemoteMonitorDir)
+	}
+	proxyTrafficPrep := fmt.Sprintf("rm -f %s/proxy-traffic-exporter.py\n", RemoteMonitorDir)
+	if useProxyTraffic {
+		proxyTrafficPrep = fmt.Sprintf("mkdir -p %s/logs\nchmod 0755 %s/proxy-traffic-exporter.py\n", RemoteProxyDir, RemoteMonitorDir)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, `#!/usr/bin/env bash
@@ -304,12 +314,12 @@ chmod 0700 %[1]s %[1]s/data %[1]s/data/vm %[1]s/data/vm-gate %[1]s/data/traffic-
 cp -a "${RUN_DIR}/monitor/." %[1]s/
 %[2]schmod 0600 %[1]s/vm.env %[1]s/dashboard.env
 chmod 0755 %[1]s/gate.py %[1]s/traffic-exporter.py
-cd %[1]s
+%[3]scd %[1]s
 docker compose -f %[1]s/compose.yaml up -d --remove-orphans
 docker compose -f %[1]s/compose.yaml ps
 update_manifest "${RUN_DIR}/meta/monitor.json"
 echo "[wander] module monitor applied"
-`, RemoteMonitorDir, caddyCleanup)
+`, RemoteMonitorDir, caddyCleanup, proxyTrafficPrep)
 
 		case module.Ingress:
 			fmt.Fprintf(&sb, `
@@ -449,7 +459,8 @@ func UpModules(ctx context.Context, runner Runner, node *config.NodeConfig, bund
 
 	stdout, stderr, err := runner.Run(ctx, args, bytes.NewReader(archive))
 	res.Output = strings.TrimSpace(stdout)
-	res.FirewallStatus = extractFirewallStatus(stdout)
+	res.FirewallStatus = extractStatusLine(stdout, "WANDER_FW_STATUS=")
+	res.SwapStatus = extractStatusLine(stdout, "WANDER_SWAP_STATUS=")
 	if err != nil {
 		outStr := strings.TrimSpace(stdout)
 		errStr := strings.TrimSpace(stderr)
@@ -467,11 +478,11 @@ func UpModules(ctx context.Context, runner Runner, node *config.NodeConfig, bund
 	return res, nil
 }
 
-func extractFirewallStatus(output string) string {
+func extractStatusLine(output, prefix string) string {
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "WANDER_FW_STATUS=") {
-			return strings.TrimPrefix(line, "WANDER_FW_STATUS=")
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimPrefix(line, prefix)
 		}
 	}
 	return ""

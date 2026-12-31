@@ -408,3 +408,93 @@ func TestPhase2ModulesConfigSecretsPortAggregationAndEndlesshSafety(t *testing.T
 		t.Fatal("expected extended module blocks to survive TOML round-trip")
 	}
 }
+
+func TestBaseSwapDefaultsValidationAndRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	paths, _ := ResolvePaths(tmp)
+	cfg, err := Init(paths, "example.com", "", "", false)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// 1. Default EffectiveBaseConfig enables 2x RAM auto-swap with swappiness=15 at /swapfile.
+	defNode := &NodeConfig{
+		Type:    NodeTypeVPS,
+		Host:    "203.0.113.60",
+		SSHPort: 22,
+		Modules: []string{"base"},
+	}
+	if err := defNode.ApplyDefaults("swdef", ""); err != nil {
+		t.Fatalf("ApplyDefaults: %v", err)
+	}
+	eff := defNode.EffectiveBaseConfig()
+	if eff.Swap == nil || eff.Swap.Enabled == nil || !*eff.Swap.Enabled {
+		t.Fatalf("expected default swap enabled, got %+v", eff.Swap)
+	}
+	if eff.Swap.Multiplier != 2.0 || eff.Swap.SizeMB != 0 || eff.Swap.Swappiness == nil || *eff.Swap.Swappiness != 15 || eff.Swap.Path != "/swapfile" {
+		t.Fatalf("unexpected default swap config: %+v", eff.Swap)
+	}
+
+	// 2. Custom swap settings survive TOML save/load round-trip.
+	disabled := false
+	swappinessZero := 0
+	customNode := &NodeConfig{
+		Type:    NodeTypeVPS,
+		Host:    "203.0.113.61",
+		SSHPort: 22,
+		Modules: []string{"base"},
+		Base: &BaseModuleConfig{
+			Swap: &SwapConfig{
+				Enabled:    &disabled,
+				Multiplier: 1.5,
+				SizeMB:     4096,
+				Swappiness: &swappinessZero,
+				Path:       "/var/swap/wander.swap",
+			},
+		},
+	}
+	if err := customNode.ApplyDefaults("swcustom", ""); err != nil {
+		t.Fatalf("ApplyDefaults custom: %v", err)
+	}
+	if err := customNode.Validate("swcustom"); err != nil {
+		t.Fatalf("Validate custom: %v", err)
+	}
+	cfg.Nodes["swcustom"] = customNode
+	if err := cfg.Save(paths.ConfigFile); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	relEff := reloaded.Nodes["swcustom"].EffectiveBaseConfig()
+	if relEff.Swap.Enabled == nil || *relEff.Swap.Enabled || relEff.Swap.Multiplier != 1.5 || relEff.Swap.SizeMB != 4096 || *relEff.Swap.Swappiness != 0 || relEff.Swap.Path != "/var/swap/wander.swap" {
+		t.Fatalf("reloaded swap mismatch: %+v", relEff.Swap)
+	}
+
+	// 3. Invalid swap values are rejected.
+	badSwappiness := 101
+	badCases := []SwapConfig{
+		{Multiplier: -1},
+		{Multiplier: 20},
+		{SizeMB: -5},
+		{Swappiness: &badSwappiness},
+		{Path: "relative/swapfile"},
+		{Path: "/"},
+		{Path: "/etc/../swapfile"},
+		{Path: "/swap file"},
+	}
+	for _, bc := range badCases {
+		n := &NodeConfig{
+			Type:    NodeTypeVPS,
+			Host:    "203.0.113.62",
+			SSHPort: 22,
+			Modules: []string{"base"},
+			Base:    &BaseModuleConfig{Swap: &bc},
+		}
+		_ = n.ApplyDefaults("swbad", "")
+		if err := n.Validate("swbad"); err == nil {
+			t.Fatalf("expected validation error for swap=%+v", bc)
+		}
+	}
+}

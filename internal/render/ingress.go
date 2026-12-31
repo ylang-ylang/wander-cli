@@ -121,7 +121,7 @@ func RenderIngressModule(cfg *config.Config, configDir, nodeName string, enabled
 	}
 
 	// 2. Render haproxy.cfg.
-	haproxyCfg := renderHAProxyConfig(nodeName, node, inCfg, hasProxy, proxyCfg, monViaHAProxy, frpsEnabled, derpEnabled)
+	haproxyCfg := renderHAProxyConfig(nodeName, node, inCfg, hasProxy, proxyCfg, hasMonitor, monViaHAProxy, frpsEnabled, derpEnabled)
 	files = append(files, BundleFile{
 		Name:    "haproxy.cfg",
 		Mode:    0o644,
@@ -248,14 +248,18 @@ func renderHAProxyConfig(
 	in config.IngressModuleConfig,
 	hasProxy bool,
 	proxyCfg config.ProxyModuleConfig,
+	hasMonitor bool,
 	monViaHAProxy bool,
 	frpsEnabled bool,
 	derpEnabled bool,
 ) string {
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "# Managed by wander CLI (module: ingress) for %s\n", nodeName)
-	b.WriteString(`global
-    stats socket /run/haproxy-admin.sock mode 660 level admin
+	b.WriteString("global\n")
+	if hasMonitor {
+		fmt.Fprintf(&b, "    log 127.0.0.1:%d local0 info\n", DefaultProxyTrafficSyslogPort)
+	}
+	b.WriteString(`    stats socket /run/haproxy-admin.sock mode 660 level admin
     stats timeout 30s
     user haproxy
     group haproxy
@@ -307,7 +311,15 @@ defaults
 	}
 
 	// Unified 443 SNI routing frontend.
-	fmt.Fprintf(&b, "frontend tls_in\n    bind :%d\n    tcp-request inspect-delay 5s\n    tcp-request content accept if { req.ssl_hello_type 1 }\n", in.PublicHTTPSPort)
+	fmt.Fprintf(&b, "frontend tls_in\n    bind :%d\n    tcp-request inspect-delay 5s\n", in.PublicHTTPSPort)
+	if hasMonitor {
+		b.WriteString("    log global\n")
+		b.WriteString("    tcp-request content set-var(txn.sni) req.ssl_sni\n")
+		b.WriteString("    tcp-request content accept if { req.ssl_hello_type 1 }\n")
+		b.WriteString("    log-format \"%ci:%cp [%tr] %ft %b/%s %Tw/%Tc/%Tt %B %ts %ac/%fc/%bc/%sc/%rc %sq/%bq sni=%[var(txn.sni)] up=%U\"\n")
+	} else {
+		b.WriteString("    tcp-request content accept if { req.ssl_hello_type 1 }\n")
+	}
 	if hasProxy {
 		fmt.Fprintf(&b, "    acl sni_xray_reality req.ssl_sni -i %s\n", proxyCfg.ServerName)
 	}
@@ -441,7 +453,11 @@ backend static_%[1]s_tls_loopback
 			fmt.Fprintf(&b, "    filter bwlim-out xray-out limit %d key str(xray-pool) table xray_reality\n", in.XrayDownloadBps)
 			fmt.Fprintf(&b, "    tcp-response content set-bandwidth-limit xray-out\n")
 		}
-		fmt.Fprintf(&b, "    server xray 127.0.0.1:%d\n\n", proxyCfg.InternalPort)
+		pp := ""
+		if hasMonitor {
+			pp = " send-proxy-v2"
+		}
+		fmt.Fprintf(&b, "    server xray 127.0.0.1:%d%s\n\n", proxyCfg.InternalPort, pp)
 	}
 
 	if frpsEnabled {

@@ -30,6 +30,9 @@ const (
 	DefaultResetDay       = 1
 	DefaultWatchdogSec    = 180
 	DefaultJournalMaxUse  = "100M"
+	DefaultSwapMultiplier = 2.0
+	DefaultSwapSwappiness = 15
+	DefaultSwapPath       = "/swapfile"
 
 	NodeTypeVPS       = "vps"
 	ReverseProxyCaddy = "caddy"
@@ -42,6 +45,7 @@ var (
 	journalSizeRe  = regexp.MustCompile(`^[1-9][0-9]*[KMG]?$`)
 	serviceNameRe  = regexp.MustCompile(`^[a-zA-Z0-9@._-]+$`)
 	containerRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	swapPathRe     = regexp.MustCompile(`^/[a-zA-Z0-9._/-]+$`)
 	defaultConflicts = []string{"crowdsec.service", "crowdsec-firewall-bouncer.service"}
 )
 
@@ -176,17 +180,28 @@ func (p *PeerSpec) UnmarshalTOML(data any) error {
 	}
 }
 
+// SwapConfig holds declarative host swapfile configuration under [nodes.<name>.base.swap].
+// Defaults to enabled with 2x host physical RAM, vm.swappiness = 15, and path = "/swapfile".
+type SwapConfig struct {
+	Enabled    *bool   `toml:"enabled" json:"enabled,omitempty"`
+	Multiplier float64 `toml:"multiplier" json:"multiplier,omitempty"`
+	SizeMB     int     `toml:"size_mb" json:"size_mb,omitempty"`
+	Swappiness *int    `toml:"swappiness" json:"swappiness,omitempty"`
+	Path       string  `toml:"path" json:"path,omitempty"`
+}
+
 // BaseModuleConfig holds declarative host baseline configuration under [nodes.<name>.base].
 type BaseModuleConfig struct {
-	FirewallEnabled  *bool    `toml:"firewall_enabled" json:"firewall_enabled,omitempty"`
-	SSHDPort         int      `toml:"sshd_port" json:"sshd_port,omitempty"`
-	AllowedTCPPorts  []int    `toml:"allowed_tcp_ports" json:"allowed_tcp_ports,omitempty"`
-	AllowedUDPPorts  []int    `toml:"allowed_udp_ports" json:"allowed_udp_ports,omitempty"`
-	WatchdogSeconds  int      `toml:"watchdog_seconds" json:"watchdog_seconds,omitempty"`
-	JournalMaxUse    string   `toml:"journal_max_use" json:"journal_max_use,omitempty"`
-	ConflictServices []string `toml:"conflict_services" json:"conflict_services,omitempty"`
-	OrphanContainers []string `toml:"orphan_containers" json:"orphan_containers,omitempty"`
-	CleanupOrphans   *bool    `toml:"cleanup_orphans" json:"cleanup_orphans,omitempty"`
+	FirewallEnabled  *bool       `toml:"firewall_enabled" json:"firewall_enabled,omitempty"`
+	SSHDPort         int         `toml:"sshd_port" json:"sshd_port,omitempty"`
+	AllowedTCPPorts  []int       `toml:"allowed_tcp_ports" json:"allowed_tcp_ports,omitempty"`
+	AllowedUDPPorts  []int       `toml:"allowed_udp_ports" json:"allowed_udp_ports,omitempty"`
+	WatchdogSeconds  int         `toml:"watchdog_seconds" json:"watchdog_seconds,omitempty"`
+	JournalMaxUse    string      `toml:"journal_max_use" json:"journal_max_use,omitempty"`
+	ConflictServices []string    `toml:"conflict_services" json:"conflict_services,omitempty"`
+	OrphanContainers []string    `toml:"orphan_containers" json:"orphan_containers,omitempty"`
+	CleanupOrphans   *bool       `toml:"cleanup_orphans" json:"cleanup_orphans,omitempty"`
+	Swap             *SwapConfig `toml:"swap" json:"swap,omitempty"`
 }
 
 // EffectiveBaseConfig returns a resolved BaseModuleConfig with defaults populated.
@@ -195,6 +210,8 @@ type BaseModuleConfig struct {
 func (n *NodeConfig) EffectiveBaseConfig() BaseModuleConfig {
 	fwEnabled := true
 	cleanupOrphans := true
+	swapEnabled := true
+	swapSwappiness := DefaultSwapSwappiness
 	res := BaseModuleConfig{
 		FirewallEnabled:  &fwEnabled,
 		SSHDPort:         n.SSHPort,
@@ -202,6 +219,13 @@ func (n *NodeConfig) EffectiveBaseConfig() BaseModuleConfig {
 		JournalMaxUse:    DefaultJournalMaxUse,
 		ConflictServices: append([]string(nil), defaultConflicts...),
 		CleanupOrphans:   &cleanupOrphans,
+		Swap: &SwapConfig{
+			Enabled:    &swapEnabled,
+			Multiplier: DefaultSwapMultiplier,
+			SizeMB:     0,
+			Swappiness: &swapSwappiness,
+			Path:       DefaultSwapPath,
+		},
 	}
 	if n.Base == nil {
 		return res
@@ -234,6 +258,26 @@ func (n *NodeConfig) EffectiveBaseConfig() BaseModuleConfig {
 	if n.Base.CleanupOrphans != nil {
 		v := *n.Base.CleanupOrphans
 		res.CleanupOrphans = &v
+	}
+	if n.Base.Swap != nil {
+		sw := n.Base.Swap
+		if sw.Enabled != nil {
+			v := *sw.Enabled
+			res.Swap.Enabled = &v
+		}
+		if sw.Multiplier > 0 {
+			res.Swap.Multiplier = sw.Multiplier
+		}
+		if sw.SizeMB > 0 {
+			res.Swap.SizeMB = sw.SizeMB
+		}
+		if sw.Swappiness != nil {
+			v := *sw.Swappiness
+			res.Swap.Swappiness = &v
+		}
+		if strings.TrimSpace(sw.Path) != "" {
+			res.Swap.Path = filepath.Clean(strings.TrimSpace(sw.Path))
+		}
 	}
 	return res
 }
@@ -513,6 +557,24 @@ func (n *NodeConfig) Validate(name string) error {
 				return fmt.Errorf("node %q: invalid base.orphan_containers entry %q", name, c)
 			}
 		}
+		if n.Base.Swap != nil {
+			sw := n.Base.Swap
+			if sw.Multiplier < 0 || sw.Multiplier > 16 {
+				return fmt.Errorf("node %q: base.swap.multiplier %g must be between 0 and 16", name, sw.Multiplier)
+			}
+			if sw.SizeMB < 0 || sw.SizeMB > 1048576 {
+				return fmt.Errorf("node %q: base.swap.size_mb %d must be between 0 and 1048576", name, sw.SizeMB)
+			}
+			if sw.Swappiness != nil && (*sw.Swappiness < 0 || *sw.Swappiness > 100) {
+				return fmt.Errorf("node %q: base.swap.swappiness %d must be between 0 and 100", name, *sw.Swappiness)
+			}
+			if p := strings.TrimSpace(sw.Path); p != "" {
+				cleaned := filepath.Clean(p)
+				if cleaned == "/" || strings.Contains(p, "..") || !swapPathRe.MatchString(cleaned) {
+					return fmt.Errorf("node %q: invalid base.swap.path %q", name, sw.Path)
+				}
+			}
+		}
 	}
 	if err := validateModuleConfigs(name, n); err != nil {
 		return err
@@ -739,6 +801,29 @@ func (c *Config) MarshalTOML() string {
 			}
 			if n.Base.CleanupOrphans != nil {
 				fmt.Fprintf(&buf, "cleanup_orphans = %v\n", *n.Base.CleanupOrphans)
+			}
+			if n.Base.Swap != nil {
+				sw := n.Base.Swap
+				fmt.Fprintf(&buf, "\n[nodes.%s.base.swap]\n", name)
+				if sw.Enabled != nil {
+					fmt.Fprintf(&buf, "enabled = %v\n", *sw.Enabled)
+				}
+				if sw.Multiplier > 0 {
+					if sw.Multiplier == float64(int64(sw.Multiplier)) {
+						fmt.Fprintf(&buf, "multiplier = %d\n", int64(sw.Multiplier))
+					} else {
+						fmt.Fprintf(&buf, "multiplier = %g\n", sw.Multiplier)
+					}
+				}
+				if sw.SizeMB > 0 {
+					fmt.Fprintf(&buf, "size_mb = %d\n", sw.SizeMB)
+				}
+				if sw.Swappiness != nil {
+					fmt.Fprintf(&buf, "swappiness = %d\n", *sw.Swappiness)
+				}
+				if strings.TrimSpace(sw.Path) != "" {
+					fmt.Fprintf(&buf, "path = %s\n", strconv.Quote(strings.TrimSpace(sw.Path)))
+				}
 			}
 		}
 		marshalExtendedModulesTOML(&buf, name, n)

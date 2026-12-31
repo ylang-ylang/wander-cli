@@ -183,9 +183,11 @@ fi
 pass "Wrong ssh_port fail-fast rejected deployment before modifying nftables"
 
 # ============================================================================
-# ASSERTION C: Independent solo `base` + 180s Watchdog + `--confirm-fw` Persistence
+# ASSERTION C: Independent solo `base` + 180s Watchdog + `--confirm-fw` Persistence + Auto-Swap
 # ============================================================================
-log "Assertion C: Solo base module -> 180s watchdog -> --confirm-fw persistence"
+log "Assertion C: Solo base module -> 180s watchdog -> --confirm-fw persistence + auto-swap sysctl/fstab"
+# Plant a conflicting vm.swappiness = 0 in /etc/sysctl.conf to verify base neutralizes it cleanly.
+docker exec "${CONTAINER}" sh -c 'printf "\nvm.swappiness = 0\n" >> /etc/sysctl.conf'
 CFG_BASE="${STATE_DIR}/cfg-solo-base"
 "${SIM_DIR}/fixtures/make-config.sh" solo-base "${CFG_BASE}" "${KEY_PATH}" "${DASH_IMG}"
 
@@ -193,6 +195,11 @@ CFG_BASE="${STATE_DIR}/cfg-solo-base"
 WD_OUT="$("${WANDER_BIN}" --config "${CFG_BASE}" vps up sim1 --skip-dns)"
 echo "${WD_OUT}"
 echo "${WD_OUT}" | grep -q "pending_confirm" || fail "expected pending_confirm on first firewall enable"
+docker exec "${CONTAINER}" grep -q "vm.swappiness = 15" /etc/sysctl.d/99-wander-swap.conf || fail "99-wander-swap.conf missing vm.swappiness = 15"
+if docker exec "${CONTAINER}" grep -qE '^\s*vm\.swappiness\s*=' /etc/sysctl.conf; then
+  fail "conflicting vm.swappiness in /etc/sysctl.conf was NOT neutralized!"
+fi
+docker exec "${CONTAINER}" grep -qE '^/swapfile[[:space:]]+none[[:space:]]+swap[[:space:]]' /etc/fstab || fail "/etc/fstab missing /swapfile swap entry"
 docker exec "${CONTAINER}" nft -n list table inet wander_fw | grep -q "tcp dport 22 accept" || fail "wander_fw missing ssh port 22"
 if docker exec "${CONTAINER}" nft -n list table inet wander_fw | grep -qE "dport.*(80|443)"; then
   fail "solo base must NOT open 80/443 when monitor is disabled!"
@@ -388,6 +395,13 @@ SUB_ROOT_CODE="$(docker exec "${CONTAINER}" curl -ks -o /dev/null -w '%{http_cod
 docker exec "${CONTAINER}" curl -kfsS -A "clash-verge/2.0" --resolve sub.sim1.wander.test:443:127.0.0.1 "https://sub.sim1.wander.test/${SUB_TOKEN}" | grep -q "type: vless" || fail "sub Clash YAML failed"
 docker exec "${CONTAINER}" curl -kfsS -A "curl/8.0" --resolve sub.sim1.wander.test:443:127.0.0.1 "https://sub.sim1.wander.test/${SUB_TOKEN}" | base64 -d | grep -q "^vless://" || fail "sub Base64 VLESS failed"
 pass "HAProxy 443 SNI routing verified: monitor vhost (/register=404), static HTML site, and UA-aware subscription (Clash YAML + Base64 VLESS)"
+
+# 2b. Verify symmetric proxy-traffic attribution exporter captured real HAProxy tls_in traffic!
+sleep 1
+PT_METRICS="$(docker exec "${CONTAINER}" curl -fsS http://127.0.0.1:8492/metrics)"
+echo "${PT_METRICS}" | grep -q 'wander_proxy_bytes_total{service="static"' || fail "proxy-traffic exporter missing service=static series:\n${PT_METRICS}"
+echo "${PT_METRICS}" | grep -q 'wander_proxy_bytes_total{service="monitor"' || fail "proxy-traffic exporter missing service=monitor series:\n${PT_METRICS}"
+pass "Symmetric proxy-traffic exporter verified (127.0.0.1:8492/metrics captured live static + monitor wander_proxy_bytes_total)"
 
 # 3. Verify `wander vps tls renew sim1 --force`: in-place .pem write preserves inode & USR2 reloads HAProxy without restart!
 PEM_INODE_BEFORE="$(docker exec "${CONTAINER}" stat -c '%i' /opt/wander/ingress/certs/mon.sim1.wander.test.pem)"

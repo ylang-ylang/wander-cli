@@ -108,3 +108,88 @@ func TestRenderBaseModuleIndependenceAndPortAggregation(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderBaseModuleAutoSwapAndDisable(t *testing.T) {
+	_, cfg, _, _ := setupTwoNodeConfig(t)
+
+	// 1. Default base render includes 99-wander-swap.conf (vm.swappiness = 15) and 2x auto-swap script.
+	defBase, err := RenderBaseModule(cfg, "us1", []string{module.Base})
+	if err != nil {
+		t.Fatalf("RenderBaseModule default: %v", err)
+	}
+	var sysctlConf, applyBase string
+	for _, f := range defBase.Files {
+		switch f.Name {
+		case "99-wander-swap.conf":
+			sysctlConf = string(f.Content)
+		case "apply-base.sh":
+			applyBase = string(f.Content)
+		}
+	}
+	if !strings.Contains(sysctlConf, "vm.swappiness = 15") {
+		t.Fatalf("missing default vm.swappiness = 15 in 99-wander-swap.conf:\n%s", sysctlConf)
+	}
+	for _, want := range []string{
+		`SWAP_PATH="/swapfile"`,
+		`SWAP_MULTIPLIER="2"`,
+		`SWAP_SIZE_MB="0"`,
+		`SWAP_SWAPPINESS="15"`,
+		"/etc/sysctl.d/99-wander-swap.conf",
+		"/etc/sysctl.conf",
+		"ensure_swap_fstab",
+		"/proc/meminfo",
+		"WANDER_SWAP_STATUS=skipped_container",
+		"WANDER_SWAP_STATUS=active",
+	} {
+		if !strings.Contains(applyBase, want) {
+			t.Fatalf("apply-base.sh missing %q:\n%s", want, applyBase)
+		}
+	}
+
+	// 2. Explicit size_mb, swappiness, and custom path are reflected cleanly.
+	swappiness := 10
+	cfg.Nodes["us1"].Base = &config.BaseModuleConfig{
+		Swap: &config.SwapConfig{
+			SizeMB:     2048,
+			Swappiness: &swappiness,
+			Path:       "/var/swapfile",
+		},
+	}
+	customBase, err := RenderBaseModule(cfg, "us1", []string{module.Base})
+	if err != nil {
+		t.Fatalf("RenderBaseModule custom swap: %v", err)
+	}
+	var customSysctl, customApply string
+	for _, f := range customBase.Files {
+		switch f.Name {
+		case "99-wander-swap.conf":
+			customSysctl = string(f.Content)
+		case "apply-base.sh":
+			customApply = string(f.Content)
+		}
+	}
+	if !strings.Contains(customSysctl, "vm.swappiness = 10") {
+		t.Fatalf("expected vm.swappiness = 10, got:\n%s", customSysctl)
+	}
+	if !strings.Contains(customApply, `SWAP_PATH="/var/swapfile"`) || !strings.Contains(customApply, `SWAP_SIZE_MB="2048"`) {
+		t.Fatalf("custom swap settings missing in apply-base.sh:\n%s", customApply)
+	}
+
+	// 3. Disabling swap omits 99-wander-swap.conf and skips swap setup.
+	disabled := false
+	cfg.Nodes["us1"].Base = &config.BaseModuleConfig{
+		Swap: &config.SwapConfig{Enabled: &disabled},
+	}
+	noSwapBase, err := RenderBaseModule(cfg, "us1", []string{module.Base})
+	if err != nil {
+		t.Fatalf("RenderBaseModule swap disabled: %v", err)
+	}
+	for _, f := range noSwapBase.Files {
+		if f.Name == "99-wander-swap.conf" {
+			t.Fatal("99-wander-swap.conf must not be rendered when swap.enabled=false")
+		}
+		if f.Name == "apply-base.sh" && !strings.Contains(string(f.Content), "WANDER_SWAP_STATUS=disabled") {
+			t.Fatalf("expected WANDER_SWAP_STATUS=disabled in apply-base.sh")
+		}
+	}
+}

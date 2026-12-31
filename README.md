@@ -110,14 +110,20 @@ firewall_enabled = true
 sshd_port = 22
 watchdog_seconds = 180
 journal_max_use = "100M"
+
+[nodes.us1.base.swap]
+enabled = true       # default: true (auto-sizes swapfile to 2x host physical RAM)
+multiplier = 2       # default: 2 (set size_mb = 2048 to pin an explicit MiB size)
+swappiness = 15      # default: 15 (persisted in /etc/sysctl.d/99-wander-swap.conf)
+path = "/swapfile"   # default: "/swapfile"
 ```
 
 Modules are **independent and freely composable** (zero forced linear dependency chain):
-- **`base`**: SSH listen-port preflight fail-fast, independent `table inet wander_fw` (never touches `/etc/nftables.conf`), `DOCKER-USER` DROP catch-all, 180s watchdog + `--confirm-fw` persistence, `journald` 100M cap + `logrotate`, conflict host service & orphan container cleanup. Automatically aggregates public TCP/UDP ports declared by every other enabled module on the node.
-- **`ingress`**: Unified `:443` SNI HAProxy router + `:80` 301 redirect + loopback TLS vhosts + optional `bwlim`, `lego` DNS-01 or `selfsigned` TLS with in-place `.pem` inode preservation & zero-downtime `kill -USR2 1` reload (`wander-tls-renew.timer` + `wander vps tls renew`), TLS-enforced `vps-frps` (auto-loopback when `proxy` is enabled for `frp-over-xray`), optional `vps-derper` and static HTML sites.
-- **`proxy`**: `vps-xray` (VLESS + REALITY with auto-minted `0600` X25519 keys/UUIDs, whole-directory bind mounts with zero anonymous Docker volumes, `xray run -test` preflight; listens directly on `:443` standalone or `127.0.0.1:10443` behind `ingress`) + optional UA-aware `vps-xray-sub` (generic Clash YAML / Base64 VLESS with user-supplied rules).
+- **`base`**: SSH listen-port preflight fail-fast, independent `table inet wander_fw` (never touches `/etc/nftables.conf`), `DOCKER-USER` DROP catch-all, 180s watchdog + `--confirm-fw` persistence, default **2× physical RAM auto-swap** (`/swapfile`, `vm.swappiness = 15`, `/etc/fstab` + `/etc/sysctl.d/99-wander-swap.conf` with disk headroom protection and container-safe fallback), `journald` 100M cap + `logrotate`, conflict host service & orphan container cleanup. Automatically aggregates public TCP/UDP ports declared by every other enabled module on the node.
+- **`ingress`**: Unified `:443` SNI HAProxy router + `:80` 301 redirect + loopback TLS vhosts + optional `bwlim`, `lego` DNS-01 or `selfsigned` TLS with in-place `.pem` inode preservation & zero-downtime `kill -USR2 1` reload (`wander-tls-renew.timer` + `wander vps tls renew`), TLS-enforced `vps-frps` (auto-loopback when `proxy` is enabled for `frp-over-xray`), optional `vps-derper` and static HTML sites. When `monitor` is also enabled, automatically emits `tls_in` SNI syslog lines to loopback `127.0.0.1:8491` and enables `send-proxy-v2` to `xray` for symmetric traffic attribution.
+- **`proxy`**: `vps-xray` (VLESS + REALITY with auto-minted `0600` X25519 keys/UUIDs, whole-directory bind mounts with zero anonymous Docker volumes, `xray run -test` preflight; listens directly on `:443` standalone or `127.0.0.1:10443` behind `ingress`; enables `acceptProxyProtocol` automatically when combined with `ingress` + `monitor`) + optional UA-aware `vps-xray-sub` (generic Clash YAML / Base64 VLESS with user-supplied rules).
 - **`security`**: Containerized `vps-crowdsec` (`127.0.0.1:8081` LAPI, lightweight 30s `wget` healthcheck, `/var/log:/var/log/host:ro` directory mount preventing logrotate inode drift, default `DISABLE_COLLECTIONS` pruning unused HTTP collections, auto-disables legacy host `crowdsec.service`), optional host `crowdsec-firewall-bouncer`, and optional multi-port `vps-endlessh` honeypot (auto-avoids host `sshd_port` + `logrotate`).
-- **`monitor`**: Decentralized `VictoriaMetrics` + `node_exporter` + `traffic-exporter` + hardened `vm-gate` + federated dashboard. Runs standalone with Caddy (`v0.1.0` compatible) or automatically integrates behind HAProxy (`reverse_proxy = "haproxy"`) when `ingress` is enabled on the same node.
+- **`monitor`**: Decentralized `VictoriaMetrics` + `node_exporter` + `traffic-exporter` + symmetric `proxy-traffic` attribution exporter (`wander_proxy_bytes_total` / `wander_proxy_dst_bytes_total` on `127.0.0.1:8492` whenever `proxy` or `ingress` is enabled on the node) + hardened `vm-gate` + federated dashboard. Runs standalone with Caddy (`v0.1.0` compatible) or automatically integrates behind HAProxy (`reverse_proxy = "haproxy"`) when `ingress` is enabled on the same node.
 
 Set `reverse_proxy = "none"` to omit Caddy and integrate loopback `127.0.0.1:8481` behind an existing HAProxy or Nginx reverse proxy.
 
