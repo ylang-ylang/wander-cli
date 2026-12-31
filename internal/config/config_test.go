@@ -498,3 +498,34 @@ func TestBaseSwapDefaultsValidationAndRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSResolversRoundTripAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	paths, err := ResolvePaths(tmp)
+	if err != nil {
+		t.Fatalf("ResolvePaths: %v", err)
+	}
+	cfg, err := Init(paths, "example.com", "zone-1", "", false)
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	cfg.DNS.Resolvers = "https://223.5.5.5/resolve,https://dns.alidns.com/resolve"
+	if err := cfg.Save(paths.ConfigFile); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded, err := Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if reloaded.DNS.Resolvers != "https://223.5.5.5/resolve,https://dns.alidns.com/resolve" {
+		t.Fatalf("reloaded resolvers mismatch: %q", reloaded.DNS.Resolvers)
+	}
+
+	if err := (DNSConfig{Resolvers: "http://insecure.example/resolve"}).Validate(); err == nil {
+		t.Fatal("expected non-https resolver URL to fail validation")
+	}
+	if err := (DNSConfig{Resolvers: "https://a.example/resolve, https://b.example/resolve"}).Validate(); err == nil {
+		t.Fatal("expected whitespace in dns.resolvers to fail validation")
+	}
+}

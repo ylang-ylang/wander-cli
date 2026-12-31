@@ -52,6 +52,166 @@ type dashSource struct {
 	Password string `json:"password"`
 }
 
+type dnsManifestNode struct {
+	Label string `json:"label"`
+	Tag   string `json:"tag"`
+}
+
+type dnsManifestEntry struct {
+	Domain     string `json:"domain"`
+	Label      string `json:"label,omitempty"`
+	Source     string `json:"source"`
+	Owner      string `json:"owner,omitempty"`
+	ExpectedIP string `json:"expected_ip,omitempty"`
+	Mode       string `json:"mode,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+type dnsManifest struct {
+	Zones   []string                   `json:"zones"`
+	Nodes   map[string]dnsManifestNode `json:"nodes"`
+	Entries []dnsManifestEntry         `json:"entries"`
+}
+
+func registrableZone(domain string) string {
+	h := strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), "."), "*.")
+	parts := strings.Split(h, ".")
+	if len(parts) >= 2 {
+		return parts[len(parts)-2] + "." + parts[len(parts)-1]
+	}
+	return h
+}
+
+func buildDNSManifest(cfg *config.Config) ([]byte, bool, error) {
+	nodes := make(map[string]dnsManifestNode)
+	zonesSet := make(map[string]bool)
+	if base := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cfg.BaseDomain)), "."); base != "" {
+		zonesSet[base] = true
+	}
+
+	seen := make(map[string]bool)
+	var entries []dnsManifestEntry
+	addEntry := func(e dnsManifestEntry) {
+		dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(e.Domain)), ".")
+		if dom == "" || seen[dom] {
+			return
+		}
+		seen[dom] = true
+		e.Domain = dom
+		entries = append(entries, e)
+		if z := registrableZone(dom); z != "" {
+			zonesSet[z] = true
+		}
+	}
+
+	for _, name := range cfg.SortedNodeNames() {
+		n := cfg.Nodes[name]
+		if n == nil {
+			continue
+		}
+		ip := strings.TrimSpace(n.PublicIP)
+		if ip != "" {
+			lbl := strings.TrimSpace(n.Location)
+			if lbl == "" {
+				lbl = name
+			}
+			nodes[ip] = dnsManifestNode{Label: lbl, Tag: name}
+		}
+		if n.Domain != "" {
+			addEntry(dnsManifestEntry{
+				Domain:     n.Domain,
+				Source:     "vps",
+				Owner:      name,
+				ExpectedIP: ip,
+				Mode:       "vhost",
+				Note:       fmt.Sprintf("%s monitor portal", name),
+			})
+		}
+		if n.Ingress != nil {
+			for _, site := range n.Ingress.StaticSites {
+				for _, h := range site.Hostnames {
+					addEntry(dnsManifestEntry{
+						Domain:     h,
+						Label:      site.Name,
+						Source:     "vps",
+						Owner:      name,
+						ExpectedIP: ip,
+						Mode:       "static",
+						Note:       fmt.Sprintf("Static site (%s)", site.Name),
+					})
+				}
+			}
+			if n.Ingress.DERP != nil && n.Ingress.DERP.Enabled && n.Ingress.DERP.Hostname != "" {
+				addEntry(dnsManifestEntry{
+					Domain:     n.Ingress.DERP.Hostname,
+					Source:     "vps",
+					Owner:      name,
+					ExpectedIP: ip,
+					Mode:       "derp",
+					Note:       "Tailscale DERP relay",
+				})
+			}
+			if n.Ingress.FRPS != nil {
+				for _, svc := range n.Ingress.FRPS.Services {
+					for _, sni := range svc.SNI {
+						addEntry(dnsManifestEntry{
+							Domain:     sni,
+							Label:      svc.Name,
+							Source:     "frp",
+							Owner:      name,
+							ExpectedIP: ip,
+							Mode:       "frp",
+							Note:       fmt.Sprintf("FRP service (%s)", svc.Name),
+						})
+					}
+				}
+			}
+		}
+		if n.Proxy != nil {
+			if n.Proxy.Subscription != nil && n.Proxy.Subscription.Enabled {
+				subDom := strings.TrimSpace(n.Proxy.Subscription.Domain)
+				if subDom == "" && cfg.BaseDomain != "" {
+					subDom = fmt.Sprintf("sub.%s.%s", name, strings.TrimSuffix(strings.ToLower(cfg.BaseDomain), "."))
+				}
+				if subDom != "" {
+					addEntry(dnsManifestEntry{
+						Domain:     subDom,
+						Source:     "vps",
+						Owner:      name,
+						ExpectedIP: ip,
+						Mode:       "vhost",
+						Note:       fmt.Sprintf("%s subscription feed", name),
+					})
+				}
+			}
+		}
+	}
+
+	if len(entries) == 0 {
+		return nil, false, nil
+	}
+
+	zones := make([]string, 0, len(zonesSet))
+	for z := range zonesSet {
+		zones = append(zones, z)
+	}
+	sort.Strings(zones)
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Domain < entries[j].Domain
+	})
+
+	raw, err := json.MarshalIndent(dnsManifest{
+		Zones:   zones,
+		Nodes:   nodes,
+		Entries: entries,
+	}, "", "  ")
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal dns manifest: %w", err)
+	}
+	raw = append(raw, '\n')
+	return raw, true, nil
+}
+
 type templateData struct {
 	NodeName         string
 	Title            string
@@ -70,10 +230,13 @@ type templateData struct {
 	ProxyTrafficSyslogPort  int
 	GatePort                int
 	DashboardPort           int
-	VMAuthUser       string
-	VMAuthPass       string
-	GateSecret       string
-	DashSourcesJSON  string
+	VMAuthUser        string
+	VMAuthPass        string
+	GateSecret        string
+	DashSourcesJSON   string
+	EnableDNSManifest bool
+	DNSManifestPath   string
+	DNSResolvers      string
 }
 
 func compactTitle(domain, fallback string) string {
@@ -167,6 +330,16 @@ func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabled
 	useCaddy := node.EffectiveReverseProxy(enabledModules) == config.ReverseProxyCaddy
 	enableProxyTraffic := module.Contains(enabledModules, module.Proxy) || module.Contains(enabledModules, module.Ingress)
 	quotaBytes := int64(math.Round(node.QuotaGiB * 1024 * 1024 * 1024))
+
+	dnsManifestBytes, enableDNSManifest, err := buildDNSManifest(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var dnsManifestContainerPath string
+	if enableDNSManifest {
+		dnsManifestContainerPath = "/etc/dashboard/dns/manifest.json"
+	}
+
 	data := templateData{
 		NodeName:                nodeName,
 		Title:                   compactTitle(node.Domain, nodeName),
@@ -189,6 +362,9 @@ func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabled
 		VMAuthPass:              selfSec.Password,
 		GateSecret:              selfSec.GateSecret,
 		DashSourcesJSON:         string(sourcesJSON),
+		EnableDNSManifest:       enableDNSManifest,
+		DNSManifestPath:         dnsManifestContainerPath,
+		DNSResolvers:            strings.TrimSpace(cfg.DNS.Resolvers),
 	}
 
 	specs := []struct {
@@ -227,6 +403,14 @@ func renderMonitorBundle(cfg *config.Config, configDir, nodeName string, enabled
 			Content: rendered,
 		})
 	}
+	if enableDNSManifest {
+		bundle.Files = append(bundle.Files, BundleFile{
+			Name:    "dns/manifest.json",
+			Mode:    0o644,
+			Secret:  false,
+			Content: dnsManifestBytes,
+		})
+	}
 	return bundle, nil
 }
 
@@ -255,6 +439,14 @@ func WriteBundle(bundle *Bundle, outDir string) ([]string, error) {
 				return nil, err
 			}
 		} else {
+			if parent := filepath.Dir(target); parent != outDir {
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					return nil, fmt.Errorf("create dir %s: %w", parent, err)
+				}
+				if err := os.Chmod(parent, 0o755); err != nil {
+					return nil, fmt.Errorf("chmod 0755 %s: %w", parent, err)
+				}
+			}
 			tmp := target + ".tmp"
 			if err := os.WriteFile(tmp, f.Content, f.Mode); err != nil {
 				return nil, fmt.Errorf("write %s: %w", target, err)

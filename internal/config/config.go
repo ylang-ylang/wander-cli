@@ -124,6 +124,22 @@ type DNSConfig struct {
 	Provider  string `toml:"provider" json:"provider"`
 	ZoneID    string `toml:"zone_id" json:"zone_id"`
 	TokenFile string `toml:"token_file" json:"token_file"`
+	Resolvers string `toml:"resolvers" json:"resolvers,omitempty"`
+}
+
+// Validate checks optional DNS resolver metadata.
+func (d DNSConfig) Validate() error {
+	if r := strings.TrimSpace(d.Resolvers); r != "" {
+		if strings.ContainsAny(r, " \t\r\n") {
+			return errors.New("dns.resolvers must not contain whitespace")
+		}
+		for _, part := range strings.Split(r, ",") {
+			if !strings.HasPrefix(part, "https://") {
+				return fmt.Errorf("dns.resolvers entry %q must start with https://", part)
+			}
+		}
+	}
+	return nil
 }
 
 // PeerSpec supports either peers = "auto" (all other vps nodes) or peers = ["a", "b"].
@@ -614,6 +630,9 @@ func Load(path string) (*Config, error) {
 	if cfg.DNS.TokenFile == "" {
 		cfg.DNS.TokenFile = DefaultCFTokenRelPath
 	}
+	if err := cfg.DNS.Validate(); err != nil {
+		return nil, err
+	}
 	for name, node := range cfg.Nodes {
 		if node == nil {
 			return nil, fmt.Errorf("node %q is empty", name)
@@ -704,6 +723,9 @@ func (c *Config) MarshalTOML() string {
 	fmt.Fprintf(&buf, "provider = %s\n", strconv.Quote(provider))
 	fmt.Fprintf(&buf, "zone_id = %s\n", strconv.Quote(c.DNS.ZoneID))
 	fmt.Fprintf(&buf, "token_file = %s\n", strconv.Quote(tokenFile))
+	if strings.TrimSpace(c.DNS.Resolvers) != "" {
+		fmt.Fprintf(&buf, "resolvers = %s\n", strconv.Quote(strings.TrimSpace(c.DNS.Resolvers)))
+	}
 
 	names := c.SortedNodeNames()
 	for _, name := range names {

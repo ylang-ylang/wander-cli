@@ -309,3 +309,89 @@ print("EXPORTER_OK")
 		t.Fatalf("traffic-exporter.py python3 verification failed: err=%v output=%s", err, string(expOut))
 	}
 }
+
+func TestRenderNodeAutoGeneratesZeroCredentialDNSManifest(t *testing.T) {
+	paths, cfg, _, _ := setupTwoNodeConfig(t)
+
+	// Add ingress static site, DERP, FRP SNI and proxy subscription on us1 to verify full auto-discovery.
+	cfg.Nodes["us1"].Ingress = &config.IngressModuleConfig{
+		StaticSites: []config.StaticSiteConfig{{Name: "landing", Hostnames: []string{"www.example.com"}}},
+		DERP:        &config.DERPConfig{Enabled: true, Hostname: "derp.us1.example.com"},
+		FRPS: &config.FRPSConfig{
+			Services: []config.FRPServiceConfig{{Name: "git", SNI: []string{"git.us1.example.com"}, RemotePort: 18443}},
+		},
+	}
+	cfg.Nodes["us1"].Proxy = &config.ProxyModuleConfig{
+		Subscription: &config.SubscriptionConfig{Enabled: true},
+	}
+	cfg.DNS.Resolvers = "https://cloudflare-dns.com/dns-query,https://dns.google/resolve"
+
+	bundle, err := RenderNode(cfg, paths.ConfigDir, "us1")
+	if err != nil {
+		t.Fatalf("RenderNode: %v", err)
+	}
+	outDir := filepath.Join(t.TempDir(), "auto-dns")
+	if _, err := WriteBundle(bundle, outDir); err != nil {
+		t.Fatalf("WriteBundle: %v", err)
+	}
+
+	envRaw, err := os.ReadFile(filepath.Join(outDir, "dashboard.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	envText := string(envRaw)
+	if strings.Contains(envText, "CF_DNS_") {
+		t.Fatalf("dashboard.env must not contain Cloudflare API vars:\n%s", envText)
+	}
+	for _, want := range []string{
+		"DNS_MANIFEST_FILE=/etc/dashboard/dns/manifest.json",
+		"DNS_RESOLVER_URLS=https://cloudflare-dns.com/dns-query,https://dns.google/resolve",
+	} {
+		if !strings.Contains(envText, want) {
+			t.Fatalf("dashboard.env missing %q:\n%s", want, envText)
+		}
+	}
+
+	compRaw, err := os.ReadFile(filepath.Join(outDir, "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(compRaw), "- ./dns:/etc/dashboard/dns:ro") {
+		t.Fatalf("compose.yaml missing directory mount ./dns:/etc/dashboard/dns:ro:\n%s", string(compRaw))
+	}
+
+	dnsDirInfo, err := os.Stat(filepath.Join(outDir, "dns"))
+	if err != nil || !dnsDirInfo.IsDir() || dnsDirInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("dns dir stat err=%v mode=%o, want 0755 dir", err, dnsDirInfo.Mode().Perm())
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(outDir, "dns", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m dnsManifest
+	if err := json.Unmarshal(manifestBytes, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	if len(m.Zones) != 1 || m.Zones[0] != "example.com" {
+		t.Fatalf("unexpected zones: %+v", m.Zones)
+	}
+	if m.Nodes["203.0.113.10"].Label != "Los Angeles" || m.Nodes["198.51.100.20"].Label != "Frankfurt" {
+		t.Fatalf("unexpected nodes: %+v", m.Nodes)
+	}
+	domains := make(map[string]dnsManifestEntry, len(m.Entries))
+	for _, e := range m.Entries {
+		domains[e.Domain] = e
+	}
+	for _, wantDom := range []string{
+		"mon.us1.example.com",
+		"mon.eu1.example.com",
+		"www.example.com",
+		"derp.us1.example.com",
+		"git.us1.example.com",
+		"sub.us1.example.com",
+	} {
+		if _, ok := domains[wantDom]; !ok {
+			t.Fatalf("manifest.json missing auto-discovered domain %q (got %+v)", wantDom, domains)
+		}
+	}
+}
